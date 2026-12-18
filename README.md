@@ -1,6 +1,12 @@
 # bman — Basalt Manager
 
-A single-binary command-line manager for the [Basalt](https://github.com/jesdga95/basalt) local LLM engine on **Windows and Linux** (RTX 50 / Blackwell).
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![CI](https://github.com/Pikachuz42/basalt-manager/actions/workflows/ci.yml/badge.svg)](https://github.com/Pikachuz42/basalt-manager/actions/workflows/ci.yml)
+![platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux-lightgrey)
+
+An open-source desktop app and CLI to install, upgrade, serve and manage the
+[Basalt](https://github.com/jesdga95/basalt) local LLM engine on **Windows and Linux** (RTX 50 / Blackwell).
+Released under the [MIT license](LICENSE).
 
 `bman` installs and upgrades the engine, downloads and verifies compatible model packs, runs the server detached, watches it, and changes ports / web UI / engine settings — all from one Rust binary with no runtime dependencies. The same crate builds **Basalt Manager**, a native desktop app (egui) with the same features in a window.
 
@@ -16,6 +22,21 @@ Basalt v0.8.0  |  engine: D:\basalt\basalt-v0.8.0-windows-x64
   log      C:\Users\Nawin\AppData\Local\basalt-manager\logs\server.log
 ```
 
+## Download (prebuilt binaries)
+
+Grab the latest release from the [Releases page](https://github.com/Pikachuz42/basalt-manager/releases/latest).
+No installer and no runtime needed — the archives contain self-contained executables:
+
+| Asset | Contents |
+| --- | --- |
+| `basalt-manager-vX.Y.Z-windows-x64.zip` | `basalt-manager.exe` (desktop app) + `bman.exe` (CLI) |
+| `basalt-manager-vX.Y.Z-linux-x64.tar.gz` | `basalt-manager` (desktop app) + `bman` (CLI) |
+| `SHA256SUMS.txt` | SHA-256 checksums of the assets |
+
+Windows: unzip anywhere, put the folder on `PATH`, double-click `basalt-manager.exe` or run `bman` from a terminal.
+Linux: extract, `install -m 755 bman basalt-manager ~/.local/bin/`. The Linux binaries are built on Ubuntu 26.04
+(glibc 2.43) — on older distros build from source (see below).
+
 ## Desktop app (Basalt Manager)
 
 ```sh
@@ -23,6 +44,8 @@ cargo build --release
 ./target/release/basalt-manager        # Windows: target\release\basalt-manager.exe
 bman ui                                 # or launch it from the CLI binary
 ```
+
+![Basalt Manager dashboard](docs/screenshot-dashboard.png)
 
 A dark-themed window (Windows / Linux — WSL2 works via WSLg) with five pages:
 
@@ -34,16 +57,18 @@ A dark-themed window (Windows / Linux — WSL2 works via WSLg) with five pages:
 
 Long operations run on worker threads with progress and a job log in the bottom bar, so the window never blocks. The GUI reads/writes exactly the same config and state files as the CLI, so `bman` and the app can be used interchangeably. First launch with no config file shows a small setup form (directories + port).
 
-## Install
+![Basalt Manager model packs](docs/screenshot-models.png)
+
+## Build from source
 
 Requires Rust (any recent stable) to build. Then:
 
 ```sh
-cargo install --path .
-# or: cargo build --release   ->  target/release/bman(.exe)
+cargo install --path . --bins      # installs bman + basalt-manager into ~/.cargo/bin
+# or: cargo build --release        ->  target/release/bman(.exe), basalt-manager(.exe)
 ```
 
-Copy `bman` (or `bman.exe` on Windows) anywhere on your `PATH`.
+Copy `bman` / `basalt-manager` anywhere on your `PATH`.
 
 Also on PATH at run time: `uv` (needed by engine install/upgrade to build the engine venv) and `nvidia-smi` (for GPU info in `status` / `monitor`).
 
@@ -249,4 +274,7 @@ libxkbcommon-x11-dev`). The CLI itself builds with no system libraries.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+[MIT](LICENSE) — © 2026 basalt-manager contributors. Use it, modify it, redistribute it, sell it;
+just keep the copyright and permission notice. See [CHANGELOG.md](CHANGELOG.md) for release notes.
+
+Basalt itself (the inference engine, `jesdga95/basalt`) is a separate project with its own license.

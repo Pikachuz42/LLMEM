@@ -1,13 +1,13 @@
 [package]
 name = "basalt-manager"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
-description = "Start, monitor and upgrade the Basalt local LLM engine on Windows and Linux."
+description = "Basalt local LLM engine manager for Windows and Linux: desktop app + CLI to install, upgrade, serve and manage models."
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/Pikachuz42/basalt-manager"
-keywords = ["basalt", "llm", "local-llm", "nvidia", "Blackwell", "cli"]
-categories = ["command-line-utilities"]
+keywords = ["basalt", "llm", "local-llm", "nvidia", "blackwell", "cli", "gui"]
+categories = ["command-line-utilities", "gui"]
 
 [[bin]]
 name = "bman"
