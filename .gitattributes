@@ -1,0 +1,5 @@
+# normalize line endings in the repository to LF; Windows tools that need CRLF get it here
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
