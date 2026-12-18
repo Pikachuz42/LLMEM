@@ -1,170 +1,228 @@
-# basalt-manager (`bman`)
+# bman — Basalt Manager
 
-A small, dependency-free command line manager for the [Basalt](https://github.com/jesdga95/basalt) local LLM inference engine (NVIDIA Blackwell, Windows x64 and Linux).
+A single-binary command-line manager for the [Basalt](https://github.com/jesdga95/basalt) local LLM engine on **Windows and Linux** (RTX 50 / Blackwell).
 
-It does the boring parts for you:
+`bman` installs and upgrades the engine, downloads and verifies compatible model packs, runs the server detached, watches it, and changes ports / web UI / engine settings — all from one Rust binary with no runtime dependencies.
 
-- **start / stop / restart** Basalt in the background (detached, survives the terminal), waiting until the model reports `loaded` on `/health`
-- **monitor** the server: process state, model/context, local + LAN URLs, GPU VRAM / utilisation / power / temperature, and recent log lines — optionally polling GitHub for new releases
-- **check** GitHub for a newer Basalt release and **upgrade** in one step: download the right asset for your OS, print/verify its SHA-256, extract it into a versioned folder, run `uv sync` + `basalt doctor`, switch the active engine and restart a running server
-- **versions / use**: keep several engine versions installed side by side and switch between them
-- **doctor**: sanity-check config, engine binary, model pack, venv, `uv`, port, GPU and GitHub reachability
-
-Works on **Windows** (`%APPDATA%\basalt-manager\config.json`) and **Linux** (`~/.config/basalt-manager/config.json`). Pure standard library Python (3.10+), no pip dependencies.
+```
+$ bman status
+Basalt v0.8.0  |  engine: D:\basalt\basalt-v0.8.0-windows-x64
+  process  running  pid 12480  since 2026-12-18T13:12:40
+  model    qwen4  loaded  ctx 262144  kv=int8 max-context=262144 ple-io=ram
+  api      http://127.0.0.1:8080/v1
+  ui       http://127.0.0.1:8080/
+  lan      http://192.168.1.50:8080
+  gpu      NVIDIA GeForce RTX 5090  vram 23.4/31.8 GiB  util 16%  228 W  39 C
+  log      C:\Users\Nawin\AppData\Local\basalt-manager\logs\server.log
+```
 
 ## Install
 
+Requires Rust (any recent stable) to build. Then:
+
 ```sh
-# from source (uv)
-uv tool install git+https://github.com/Pikachuz42/basalt-manager
-
-# or from a checkout
-git clone https://github.com/Pikachuz42/basalt-manager && cd basalt-manager
-uv tool install .
-
-# or run without installing
-uv run bman --help        # / python -m basalt_manager --help
+cargo install --path .
+# or: cargo build --release   ->  target/release/bman(.exe)
 ```
 
-`pipx install .` works too. The console command is `bman`.
+Copy `bman` (or `bman.exe` on Windows) anywhere on your `PATH`.
+
+Also on PATH at run time: `uv` (needed by engine install/upgrade to build the engine venv) and `nvidia-smi` (for GPU info in `status` / `monitor`).
 
 ## Quick start
 
-You need an NVIDIA GPU on Basalt's supported list (RTX 50-series / Blackwell) and a driver new enough for CUDA 13. On Windows, cuBLAS from the CUDA 13 toolkit must be on `PATH` (or `CUDA_PATH` set) — `bman doctor` tells you.
-
 ```sh
-# 1. write a config (point it at where engines and .basalt packs live / should live)
-bman init --engines-dir D:/basalt --models-dir D:/basalt/models \
-          --model-pack Qwen4-35B-A3B-NVFP4.basalt \
-          --host 0.0.0.0 --port 8080 --kv int8 --context 262144 --ple-io ram
-
-# 2. if no engine is installed yet, download the latest release for your OS
-bman upgrade
-
-# 3. start it in the background and wait for "loaded"
-bman start
-
-# 4. look at it
-bman status
-bman monitor            # live view, Ctrl+C to quit
-bman logs -f
+bman init --engines-dir D:\basalt --models-dir D:\basalt\models --port 8080
+bman doctor                       # config, engine, model, uv, gpu, GitHub
+bman upgrade                      # download + verify + extract the latest engine release
+bman model install jesdga/Qwen4-35B-A3B-Basalt --file NVFP4 --use
+bman start                        # detached; waits until the model is loaded
 ```
 
-The server speaks the OpenAI and Anthropic APIs: `http://127.0.0.1:8080/v1` (or `http://<lan-ip>:8080/v1` when `--host 0.0.0.0`), web console at `http://127.0.0.1:8080/`.
+Or start from an existing engine/model directory you already have:
+
+```sh
+bman init --engine-dir D:/basalt/basalt-v0.8.0-windows-x64 \
+          --models-dir D:/basalt/models \
+          --model-pack Qwen4-35B-A3B-NVFP4.basalt \
+          --context 262144 --kv int8 --ple-io ram
+```
 
 ## Commands
 
 | Command | What it does |
-|---|---|
-| `bman init [opts]` | write the config file (auto-detects the newest installed engine and, if given an absolute `--model-pack`, its folder) |
-| `bman start [--no-wait] [--timeout S] [--foreground]` | launch `basalt serve --config <generated router config>` detached, wait for `/health` `loaded`; `--foreground` runs it in this terminal instead |
-| `bman stop [--timeout S]` | stop the process recorded in the state file (Windows: `taskkill /T /F`; Linux: SIGTERM, then SIGKILL, on its process group) |
+| --- | --- |
+| `bman init [...]` | Write a config file (`--force` to overwrite). Flags: `--engines-dir --engine-dir --models-dir --model-pack --alias --host --port --kv --context --ple-io` |
+| `bman start [--no-wait] [--timeout S]` | Start the engine detached, wait for `/health` `loaded: true`, print the URL |
+| `bman stop [--timeout S]` | Stop the server **this tool started** (state file); leaves foreign servers alone |
 | `bman restart` | stop + start |
-| `bman status [--json]` | process, model, `ctx`, `kv`/args, API/UI/LAN URLs, GPU line, log path |
-| `bman monitor [--interval S] [--once] [--check-updates]` | refreshing dashboard of the above + last 6 log lines; `--check-updates` adds "update vX available" |
-| `bman logs [-n N] [-f]` | tail / follow the server log |
-| `bman check [--json]` | compare installed engine with the latest GitHub release; **exit 2** when an update is available |
-| `bman upgrade [--version TAG] [--force] [--no-restart]` (alias `install`) | download + verify + extract + `uv sync` + `doctor`, activate it, restart a running server on it |
-| `bman versions [--json]` | list installed engines under `engines_dir`, `*` marks the active one |
-| `bman use <ver> [--no-restart]` | switch the active engine to an already-installed version (restarts a running server) |
-| `bman doctor` | checks config, platform, engine, model file, venv, `uv`, port, GPU, GitHub reachability |
-| `bman open` | open the web UI in the default browser |
-| `bman config` | print config + state paths and the config JSON |
+| `bman status [--json]` | Process, model, context, URLs (local + LAN), GPU, log path |
+| `bman monitor [--interval S] [--once] [--check-updates]` | Live view of the above + last log lines (+ GitHub update notices) |
+| `bman logs [-n N] [-f]` | Server log tail, `-f` to follow |
+| `bman check [--json]` | Compare installed vs latest release; **exit 2** when an update is available |
+| `bman upgrade` / `bman install` | Download, sha-verify, extract the latest release, run `uv sync` + `doctor`, set it active, restart if running. `--version TAG`, `--force`, `--no-restart` |
+| `bman versions [--json]` | Installed engine folders for this platform |
+| `bman use <ver> [--no-restart]` | Switch to another installed engine version |
+| `bman doctor` | Check config, engine binary + `basalt doctor`, model pack, `uv`, GPU, GitHub reachability |
+| `bman open` | Open the web UI in the default browser |
+| `bman config [show]` | Print the effective config |
+| `bman config get KEY` | Read a dotted key, e.g. `port`, `engine_args.kv`, `web.port` |
+| `bman config set KEY VALUE [--no-restart]` | Write a dotted key (JSON/bool/number aware); restarts a running server when the key affects it |
+| `bman config unset KEY [--no-restart]` | Remove a key |
+| `bman port [N] [--no-restart]` | Show or change the API port (restarts a running server, prints the new URLs) |
+| `bman webui [--port P\|same] [--host H] [--open\|--no-open] [--no-restart]` | Show or change web UI options (own port / listen address / auto-open browser) |
+| `bman model list [--remote] [-q Q] [--limit N] [--json]` | Installed packs in `models_dir`; `--remote` adds the Hugging Face catalog |
+| `bman model install <owner/repo\|URL\|pack> [--file F] [--alias A] [--use] [--no-verify] [--no-restart]` | Download a compatible `.basalt` pack, verify sha256 against the HF LFS checksum, optionally activate it |
+| `bman model use <pack> [--alias A] [--no-restart]` | Make an installed pack the active model (restarts a running server) |
+| `bman model remove <pack> [--yes] [--force]` | Delete a pack from `models_dir`; refuses the active pack unless `--force` |
 
-Global option: `--config PATH` (or env `BASALT_MANAGER_CONFIG`). Other env overrides: `BASALT_MANAGER_STATE_DIR` (state/logs/downloads), `GITHUB_TOKEN` (raises the GitHub API rate limit; optional).
+Global: `--config FILE` (or env `BASALT_MANAGER_CONFIG`) overrides the config path.
+
+## Model packs
+
+`bman model list --remote` queries the Hugging Face API for the author set in `hf_author`
+(default `jesdga`) and shows every Basalt repo with its `.basalt` files and sizes.
+
+```sh
+$ bman model list --remote --limit 3
+Installed packs in D:\basalt\models
+  * Qwen4-35B-A3B-NVFP4.basalt           32.02 GiB   active (alias qwen4)
+
+Available on Hugging Face (jesdga)
+  jesdga/Qwen3.8-Flash-Next-Basalt   (8138160 downloads, 203 likes)
+      Qwen3.8-FN-NVFP4-DQ6_K.basalt              122.64 GiB
+      ...
+```
+
+Installing is ambiguity-safe: when a repo has several files you must pick with `--file`
+(exact name or unique substring, e.g. `--file NVFP4`). The download streams to
+`models_dir/<file>.part`, is renamed on success, its SHA-256 is compared to the LFS checksum
+published by Hugging Face (`--no-verify` skips), and free disk space is checked first. An
+existing file with the expected size is not downloaded again — only verified. Set `HF_TOKEN`
+for gated/private repos.
+
+Removal only touches `.basalt` files inside `models_dir`, asks for confirmation on a TTY
+(`--yes` in scripts), and refuses the currently active pack unless `--force`.
+
+## Changing port and web UI
+
+```sh
+bman port 8085              # API moves to :8085; a running server is restarted; new URLs printed
+bman webui --port 8095      # serve the web page on its own port (API stays 8080)
+bman webui --port same      # back to one port for API + UI
+bman webui --host 0.0.0.0 --open   # expose the page on the LAN and open a browser on load
+bman webui                  # show api/ui/ui_lan URLs
+```
+
+These are sugar over `bman config set port / web.port / web.host / web.open`, so `--config FILE`
+and `BASALT_MANAGER_CONFIG` work the same, and you can inspect the result in `status`, the
+generated `serve.json`, or with `bman status --json` (`urls.api`, `urls.ui`, `urls.lan`, `urls.ui_lan`).
 
 ## Config file
 
-`bman init` writes JSON (Windows `%APPDATA%\basalt-manager\config.json`, Linux `~/.config/basalt-manager/config.json`):
+JSON, at
 
-```json
-{
-  "engines_dir": "D:/basalt",
-  "engine_dir": "D:/basalt/basalt-v0.8.0-windows-x64",
-  "models_dir": "D:/basalt/models",
-  "model_pack": "Qwen4-35B-A3B-NVFP4.basalt",
-  "model_alias": "qwen4",
-  "host": "0.0.0.0",
-  "port": 8080,
-  "engine_args": { "kv": "int8", "max-context": 262144, "ple-io": "ram" },
-  "env": {},
-  "extra_args": [],
-  "restart_on_upgrade": true,
-  "github_repo": "jesdga95/basalt",
-  "startup_timeout": 300
-}
-```
+* Windows: `%APPDATA%\basalt-manager\config.json`
+* Linux: `$XDG_CONFIG_HOME|~/.config/basalt-manager/config.json`
+* overridden by `--config FILE` or `BASALT_MANAGER_CONFIG`
 
-- `engines_dir` holds versioned engine folders named `basalt-vX.Y.Z-windows-x64` / `basalt-vX.Y.Z-linux-x64` (exactly as the release archives unpack).
-- `engine_dir` is the active engine; leave it empty to always use the newest installed one.
-- `model_pack` is a file name under `models_dir` or an absolute path.
-- `engine_args` are written into the generated Basalt router config (`--config` file at `<state>/serve.json`) as model-entry keys. `true` adds a bare flag, `false`/`null` omit it, every other value is passed as `--key value`.
-- `env` adds/overrides environment variables for the engine process (e.g. `LD_LIBRARY_PATH` on a Linux box without system cuBLAS).
-- `extra_args` are appended to `basalt serve`.
+State (state file, generated `serve.json`, `logs/server.log`) lives under
+`%LOCALAPPDATA%\basalt-manager` / `$XDG_STATE_HOME|~/.local/state/basalt-manager`
+(override: `BASALT_MANAGER_STATE_DIR`).
 
-State, generated `serve.json`, logs and downloads live in `%LOCALAPPDATA%\basalt-manager` (Windows) or `~/.local/state/basalt-manager` (Linux).
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `engines_dir` | `""` | Where engine folders (`basalt-vX.Y.Z-<platform-tag>`) live |
+| `engine_dir` | `""` | Active engine folder (falls back to the newest under `engines_dir`) |
+| `models_dir` | `""` | Where `.basalt` model packs live |
+| `model_pack` | `""` | Active pack: absolute path, or file name inside `models_dir` |
+| `model_alias` | `"qwen4"` | Alias exposed on the API / web UI |
+| `host` | `"0.0.0.0"` | API listen address (`0.0.0.0` = LAN, `127.0.0.1` = local) |
+| `port` | `8080` | API + web UI port |
+| `engine_args` | `{"kv":"int8","max-context":262144,"ple-io":"ram"}` | Written into the generated router config; `null`/`false` removes a key, `true` writes a switch |
+| `web` | `{"port":null,"host":"127.0.0.1","open":false}` | Web UI: own port (`web-port`), page listen address (`web-host`), auto-open browser (`open`) |
+| `env` | `{}` | Extra environment for the engine (e.g. `LD_LIBRARY_PATH` for cuBLAS in WSL) |
+| `extra_args` | `[]` | Extra args appended to `basalt serve` |
+| `restart_on_upgrade` | `true` | Restart a running server after switching engine |
+| `github_repo` | `"jesdga95/basalt"` | Release source |
+| `startup_timeout` | `300` | Seconds `bman start` waits for the model to load |
+| `hf_author` | `"jesdga"` | Hugging Face author listed by `model list --remote` |
 
-## How start/stop works
+Restart-triggering keys: `engine_dir engines_dir models_dir model_pack model_alias host port engine_args env extra_args web`.
 
-`bman start` generates `<state>/serve.json` (Basalt router config v2), launches `bin/basalt(.exe) serve --config <that>` **detached** (Windows: `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`; Linux: `start_new_session=True`) with output appended to `<state>/logs/server.log`, records `{pid, started, engine_dir, port, …}` in `<state>/server.json`, then polls `GET /health` until `loaded: true` (printing progress). If the process exits early, the last log lines are shown. `stop` reads the pid from the state file and terminates its process tree/group; it never kills a server it did not start.
+## How it runs the engine
 
-## Autostart
+1. `bman start` writes `<state>/serve.json` — a Basalt router config (version 2) built from
+   the active pack, `engine_args`, `host`/`port` and `web` options.
+2. It launches `bin/basalt serve --config <serve.json>` (Windows: `.exe`) from the engine
+   dir, **detached** (Windows `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`; Unix
+   `process_group(0)`), stdout/stderr appended to `<state>/logs/server.log`, and records the
+   pid + details in `<state>/server.json`. On Windows the detached child cannot inherit the
+   caller's stdio pipes, so `bman start | tee …` returns as soon as the model is ready.
+3. It waits on `GET /health` until `loaded: true` (printing load progress), then prints the
+   API URL. `bman stop` terminates only the recorded pid (and its tree / process group);
+   a server started by other means is never killed — `bman status` shows it as
+   *answering (not tracked by bman)*.
+4. Engine upgrades download to `<state>/downloads`, verify sha256 against the release's
+   published `*.sha256` asset when present, extract (zip on Windows, tar.gz on Linux, with
+   path-traversal rejection), run `uv sync` + `basalt doctor`, and record the new
+   `engine_dir`.
 
-**Windows** – a logon scheduled task (no admin needed for your own task):
+Tokens: `GITHUB_TOKEN` (optional, higher GitHub API rate limits / private repos) and
+`HF_TOKEN` (optional, gated Hugging Face repos).
 
-```powershell
-$bman = (Get-Command bman).Source
-$a = New-ScheduledTaskAction -Execute $bman -Argument 'start'
-$t = New-ScheduledTaskTrigger -AtLogOn
-Register-ScheduledTask -TaskName 'Basalt Server' -Action $a -Trigger $t -Force
-```
+## Run it at login / boot
 
-**Linux** – a systemd user unit (`~/.config/systemd/user/basalt.service`):
+`bman start` is idempotent, so register it anywhere:
 
-```ini
-[Unit]
-Description=Basalt local LLM server (basalt-manager)
-After=network-online.target
+* **Windows** — Task Scheduler, trigger *At log on*, action `C:\path\to\bman.exe` with
+  argument `start`.
+* **Linux** — a systemd user unit (`~/.config/systemd/user/basalt-manager.service`):
 
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=%h/.local/bin/bman start
-ExecStop=%h/.local/bin/bman stop
+  ```ini
+  [Unit]
+  Description=Basalt engine (bman)
+  After=network-online.target
 
-[Install]
-WantedBy=default.target
-```
+  [Service]
+  Type=forking
+  ExecStart=%h/.local/bin/bman start --no-wait
+  ExecStop=%h/.local/bin/bman stop
+  RemainAfterExit=yes
+  Restart=no
 
-`systemctl --user enable --now basalt.service` (and `loginctl enable-linger $USER` if you want it to survive logout). For a supervised foreground run under systemd instead, use `ExecStart=... bman start --foreground` with `Type=simple` and drop `ExecStop`.
+  [Install]
+  WantedBy=default.target
+  ```
 
-### Keeping the version current
+  `systemctl --user enable --now basalt-manager` (and `loginctl enable-linger $USER` if it should
+  start without a login session).
 
-- `bman check` exits `2` when a newer release exists — drop it in cron/Task Scheduler or a shell profile to get notified.
-- `bman monitor --check-updates` shows a banner while it runs.
-- `bman upgrade` (or `bman upgrade --version v0.9.0`) installs, verifies, and switches; add `--no-restart` if you want to roll the restart yourself (or with `systemctl --user restart basalt`). Old engine folders stay on disk so `bman use 0.8.0` can roll back instantly.
+## Platform notes
 
-### macOS / other platforms
-
-Basalt only publishes Linux (x64/arm64) and Windows (x64/arm64) builds, so `bman` refuses to install engines on other platforms (`platform tag` error in `bman doctor`). The process/config code itself is POSIX-friendly.
+* **Windows**: zip assets, process tree kill via `taskkill /T /F`, pid check via Win32
+  `OpenProcess`/`GetExitCodeProcess`, ANSI colours enabled on the console when supported.
+  `CUDA_PATH\bin` and `CUDA_PATH\bin\x64` are prepended to the engine's `PATH` for you.
+* **Linux / WSL2**: tar.gz assets, process-group SIGTERM then SIGKILL, `/proc` pid check,
+  browser opening via `xdg-open` / `wslview` / `gio` (then `cmd.exe start` fallback). In WSL
+  the model pack is usually on `/mnt/d/...` (9P) — expect slower first load than native;
+  decode throughput measured ~7–8 % higher than Windows for the same GPU.
 
 ## Development
 
 ```sh
-git clone https://github.com/Pikachuz42/basalt-manager && cd basalt-manager
-python -m unittest discover -s tests -v      # stdlib only, runs on Windows and Linux
-python -m basalt_manager --help
+cargo test            # 34 unit tests + 4 CLI integration tests, Windows and Linux
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
 ```
 
-Layout: `basalt_manager/sysutil.py` (platform/process/GPU helpers), `config.py` (config + state paths), `releases.py` (GitHub API, assets, download), `upgrade.py` (extract/uv sync/doctor/install), `server.py` (router config, start/stop/status/health), `cli.py` (argparse commands + output). `tests/test_core.py` covers version parsing, asset selection, config/state round-trips, serve-config generation, zip/tar extraction (incl. path-traversal rejection), health polling against a local HTTP server, pid checks, log tailing and CLI parsing. CI runs the suite on ubuntu-latest and windows-latest (Python 3.10/3.12/3.13).
-
-## Notes & limitations
-
-- Basalt's release assets don't publish checksums today; `bman` prints the downloaded SHA-256 and verifies against a `<asset>.sha256` asset automatically if upstream ever adds one. Compare it yourself if you want extra assurance.
-- `upgrade` needs `uv` on `PATH` to prepare the engine's Python environment (`uv sync`); without it the archive is still installed and you get a warning with the one command to run.
-- `monitor`, `status` and `doctor` only read public/local endpoints: `/health` on the server, `nvidia-smi` (optional), and GitHub's public releases API.
-- Tested with Basalt v0.8.0 and Qwen4-35B-A3B-NVFP4 on Windows 11 (RTX 5090) and Ubuntu 26.04 on WSL2.
+Layout: `src/cli.rs` (clap + commands), `src/config.rs` (paths, defaults, dotted keys),
+`src/server.rs` (serve.json, start/stop/status, health, log tail), `src/upgrade.rs`
+(release install, archive extraction, uv sync, doctor), `src/models.rs` (HF catalog,
+verified download, removal), `src/releases.rs` (GitHub API + version/asset logic),
+`src/net.rs` (HTTP + sha256), `src/sys.rs` (process/GPU/platform helpers), `src/ui.rs`
+(colours, status block).
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Basalt itself is a separate project by jesdga95 and is not bundled here.
+MIT — see [LICENSE](LICENSE).
