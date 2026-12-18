@@ -13,6 +13,10 @@ categories = ["command-line-utilities"]
 name = "bman"
 path = "src/main.rs"
 
+[[bin]]
+name = "basalt-manager"
+path = "src/bin/basalt_manager.rs"
+
 [lib]
 name = "basalt_manager"
 path = "src/lib.rs"
@@ -28,6 +32,7 @@ flate2 = "1"
 sha2 = "0.10"
 hex = "0.4"
 fs2 = "0.4"
+eframe = "0.32"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Console"] }

@@ -3,6 +3,7 @@
 //! The crate exposes a library (`basalt_manager`) used by the `bman` binary and the tests.
 
 pub mod config;
+pub mod gui;
 pub mod models;
 pub mod net;
 pub mod releases;

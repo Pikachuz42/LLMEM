@@ -106,6 +106,8 @@ pub enum Cmd {
     Doctor,
     /// Open the web UI in the default browser
     Open,
+    /// Open the desktop app (Basalt Manager GUI)
+    Ui,
     /// Show or change settings: [show] | get KEY | set KEY VALUE | unset KEY
     Config(ConfigArgs),
     /// Show or change the API port (restarts a running server)
@@ -308,6 +310,7 @@ fn dispatch(cli: Cli) -> Result<i32, String> {
         } => cmd_use(path.as_deref(), &version, no_restart),
         Cmd::Doctor => cmd_doctor(path.as_deref()),
         Cmd::Open => cmd_open(path.as_deref()),
+        Cmd::Ui => crate::gui::run(path.clone()),
         Cmd::Config(a) => cmd_config(a, path.as_deref()),
         Cmd::Port { value, no_restart } => cmd_port(path.as_deref(), value.as_deref(), no_restart),
         Cmd::Webui(a) => cmd_webui(&a, path.as_deref()),
@@ -803,7 +806,7 @@ fn cmd_use(config_override: Option<&Path>, version: &str, no_restart: bool) -> R
 
 // ------------------------------------------------------------------ config / port / webui
 
-fn port_number(text: &str) -> Result<u16, String> {
+pub(crate) fn port_number(text: &str) -> Result<u16, String> {
     let n: i64 = text
         .trim()
         .parse()
@@ -1385,7 +1388,7 @@ fn cmd_doctor(config_override: Option<&Path>) -> Result<i32, String> {
     }
 }
 
-fn open_in_browser(url: &str) -> Result<(), String> {
+pub(crate) fn open_browser(url: &str) -> Result<(), String> {
     if cfg!(windows) {
         let status = std::process::Command::new("cmd")
             .args(["/C", "start", "", url])
@@ -1431,7 +1434,7 @@ fn cmd_open(config_override: Option<&Path>) -> Result<i32, String> {
         .unwrap_or("http://127.0.0.1:8080/")
         .to_string();
     println!("{}", ui::dim(&format!("opening {url}")));
-    open_in_browser(&url)?;
+    open_browser(&url)?;
     Ok(0)
 }
 
@@ -1533,6 +1536,8 @@ mod tests {
         }
         let c = parse(&["install"]);
         assert!(matches!(c.command, Cmd::Upgrade { .. }));
+        let c = parse(&["ui"]);
+        assert!(matches!(c.command, Cmd::Ui));
         let c = parse(&["logs", "-n", "5", "-f"]);
         match c.command {
             Cmd::Logs { lines, follow } => {

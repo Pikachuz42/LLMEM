@@ -2,7 +2,7 @@
 
 A single-binary command-line manager for the [Basalt](https://github.com/jesdga95/basalt) local LLM engine on **Windows and Linux** (RTX 50 / Blackwell).
 
-`bman` installs and upgrades the engine, downloads and verifies compatible model packs, runs the server detached, watches it, and changes ports / web UI / engine settings — all from one Rust binary with no runtime dependencies.
+`bman` installs and upgrades the engine, downloads and verifies compatible model packs, runs the server detached, watches it, and changes ports / web UI / engine settings — all from one Rust binary with no runtime dependencies. The same crate builds **Basalt Manager**, a native desktop app (egui) with the same features in a window.
 
 ```
 $ bman status
@@ -15,6 +15,24 @@ Basalt v0.8.0  |  engine: D:\basalt\basalt-v0.8.0-windows-x64
   gpu      NVIDIA GeForce RTX 5090  vram 23.4/31.8 GiB  util 16%  228 W  39 C
   log      C:\Users\Nawin\AppData\Local\basalt-manager\logs\server.log
 ```
+
+## Desktop app (Basalt Manager)
+
+```sh
+cargo build --release
+./target/release/basalt-manager        # Windows: target\release\basalt-manager.exe
+bman ui                                 # or launch it from the CLI binary
+```
+
+A dark-themed window (Windows / Linux — WSL2 works via WSLg) with five pages:
+
+* **Dashboard** — Start / Stop / Restart server buttons, Open web UI, process + model + context, API / Web UI / LAN endpoints (copy/open), GPU load + VRAM bar. Live status refreshes every 2 s.
+* **Engine** — *Check latest release* (GitHub), *Install latest* or type a tag and *Install*, list of installed engine folders with **Use** to switch (restarts a running server). Installs download with a progress bar, verify sha256, extract, run `uv sync` + `doctor`.
+* **Models** — installed `.basalt` packs with size, **Use**, **Remove** (active pack protected); *Fetch catalog* queries Hugging Face for `hf_author` (searchable) and lists every repo/file with a **Download** button. Downloads stream with a progress bar and are verified against the published LFS sha256; an already-present file with the right size is verified, not re-downloaded.
+* **Settings** — API port/listen address, web UI port/address + auto-open browser, model alias, max context / KV / ple-io, engines/engine/models directory and active pack. *Save* or *Save & restart server*.
+* **Logs** — live tail of the server log.
+
+Long operations run on worker threads with progress and a job log in the bottom bar, so the window never blocks. The GUI reads/writes exactly the same config and state files as the CLI, so `bman` and the app can be used interchangeably. First launch with no config file shows a small setup form (directories + port).
 
 ## Install
 
@@ -65,6 +83,7 @@ bman init --engine-dir D:/basalt/basalt-v0.8.0-windows-x64 \
 | `bman use <ver> [--no-restart]` | Switch to another installed engine version |
 | `bman doctor` | Check config, engine binary + `basalt doctor`, model pack, `uv`, GPU, GitHub reachability |
 | `bman open` | Open the web UI in the default browser |
+| `bman ui` | Open the desktop app (Basalt Manager GUI) |
 | `bman config [show]` | Print the effective config |
 | `bman config get KEY` | Read a dotted key, e.g. `port`, `engine_args.kv`, `web.port` |
 | `bman config set KEY VALUE [--no-restart]` | Write a dotted key (JSON/bool/number aware); restarts a running server when the key affects it |
@@ -211,17 +230,22 @@ Tokens: `GITHUB_TOKEN` (optional, higher GitHub API rate limits / private repos)
 ## Development
 
 ```sh
-cargo test            # 34 unit tests + 4 CLI integration tests, Windows and Linux
+cargo test            # 36 unit tests + 4 CLI integration tests, Windows and Linux
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-Layout: `src/cli.rs` (clap + commands), `src/config.rs` (paths, defaults, dotted keys),
+Layout: `src/bin/basalt_manager.rs` (GUI binary), `src/gui.rs` (egui desktop app),
+`src/cli.rs` (clap + commands), `src/config.rs` (paths, defaults, dotted keys),
 `src/server.rs` (serve.json, start/stop/status, health, log tail), `src/upgrade.rs`
 (release install, archive extraction, uv sync, doctor), `src/models.rs` (HF catalog,
 verified download, removal), `src/releases.rs` (GitHub API + version/asset logic),
 `src/net.rs` (HTTP + sha256), `src/sys.rs` (process/GPU/platform helpers), `src/ui.rs`
 (colours, status block).
+
+Linux build of the GUI needs the usual OpenGL/X11/Wayland headers (on a desktop Ubuntu they
+are already installed; on a bare container: `libxkbcommon-dev libgl1-mesa-dev libwayland-dev
+libxkbcommon-x11-dev`). The CLI itself builds with no system libraries.
 
 ## License
 
