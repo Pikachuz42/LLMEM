@@ -180,11 +180,10 @@ pub fn uv_sync(engine_dir: &Path) -> (bool, String) {
             ),
         );
     };
-    match Command::new(uv)
-        .arg("sync")
-        .current_dir(engine_dir)
-        .output()
-    {
+    let mut cmd = Command::new(uv);
+    cmd.arg("sync").current_dir(engine_dir);
+    sys::hide_window(&mut cmd);
+    match cmd.output() {
         Ok(out) => {
             let ok = out.status.success();
             let combined = format!(
@@ -215,11 +214,10 @@ pub fn run_doctor(engine_dir: &Path) -> (bool, String) {
     if !bin.exists() {
         return (false, "binary missing".to_string());
     }
-    match Command::new(&bin)
-        .arg("doctor")
-        .current_dir(engine_dir)
-        .output()
-    {
+    let mut cmd = Command::new(&bin);
+    cmd.arg("doctor").current_dir(engine_dir);
+    sys::hide_window(&mut cmd);
+    match cmd.output() {
         Ok(out) => {
             let ok = out.status.success();
             let combined = format!(

@@ -174,19 +174,45 @@ pub fn tail_file(path: &Path, n: usize) -> Vec<String> {
     lines
 }
 
-/// Version of an engine directory: binary `--version`, else the folder name.
+fn version_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, Option<Version>>>
+{
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, Option<Version>>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Version of an engine directory: binary `--version` (cached per path), else the folder name.
 pub fn engine_version(engine_dir: &Path) -> Option<Version> {
+    let key = engine_dir.to_string_lossy().to_string();
+    if let Some(hit) = version_cache()
+        .lock()
+        .ok()
+        .and_then(|c| c.get(&key).copied())
+    {
+        return hit;
+    }
+    let mut found = None;
     let bin = sys::engine_binary(engine_dir);
-    if let Ok(out) = Command::new(&bin).arg("--version").output() {
-        if let Some(v) = parse_version(&String::from_utf8_lossy(&out.stdout)) {
-            return Some(v);
+    if bin.exists() {
+        let mut cmd = Command::new(&bin);
+        cmd.arg("--version");
+        sys::hide_window(&mut cmd);
+        if let Ok(out) = cmd.output() {
+            found = parse_version(&String::from_utf8_lossy(&out.stdout));
         }
     }
-    let name = engine_dir
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
-    parse_version(&name)
+    if found.is_none() {
+        let name = engine_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        found = parse_version(&name);
+    }
+    if let Ok(mut cache) = version_cache().lock() {
+        cache.insert(key, found);
+    }
+    found
 }
 
 pub fn engine_version_str(engine_dir: &Path) -> Option<String> {

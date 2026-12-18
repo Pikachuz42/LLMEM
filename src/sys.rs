@@ -108,6 +108,22 @@ pub fn init_terminal() {
     win::enable_vt();
 }
 
+/// Hide the console window of a child process on Windows.
+///
+/// A GUI-subsystem parent (`basalt-manager.exe`) has no console, so spawning a console tool
+/// (nvidia-smi, basalt.exe --version, uv, taskkill, ...) without CREATE_NO_WINDOW makes
+/// Windows flash a fresh console window for every call — the GUI status poll runs every 2 s,
+/// which is very visible. Call this on every `Command` before spawning.
+pub fn hide_window(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// Terminate a detached process and its children. Returns true when it is gone.
 pub fn terminate_tree(pid: u32, timeout: Duration) -> bool {
     if !pid_alive(pid) {
@@ -115,11 +131,12 @@ pub fn terminate_tree(pid: u32, timeout: Duration) -> bool {
     }
     #[cfg(windows)]
     {
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
+        let mut cmd = Command::new("taskkill");
+        cmd.args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+            .stderr(Stdio::null());
+        hide_window(&mut cmd);
+        let _ = cmd.status();
     }
     #[cfg(unix)]
     {
@@ -237,13 +254,13 @@ pub struct Gpu {
 }
 
 pub fn gpu_info() -> Option<Gpu> {
-    let out = Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=name,memory.used,memory.total,utilization.gpu,power.draw,temperature.gpu",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
-        .ok()?;
+    let mut cmd = Command::new("nvidia-smi");
+    cmd.args([
+        "--query-gpu=name,memory.used,memory.total,utilization.gpu,power.draw,temperature.gpu",
+        "--format=csv,noheader,nounits",
+    ]);
+    hide_window(&mut cmd);
+    let out = cmd.output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     let line = text.lines().find(|l| !l.trim().is_empty())?;
     let parts: Vec<&str> = line.split(',').map(|p| p.trim()).collect();

@@ -1390,8 +1390,10 @@ fn cmd_doctor(config_override: Option<&Path>) -> Result<i32, String> {
 
 pub(crate) fn open_browser(url: &str) -> Result<(), String> {
     if cfg!(windows) {
-        let status = std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/C", "start", "", url]);
+        sys::hide_window(&mut cmd);
+        let status = cmd
             .status()
             .map_err(|e| format!("could not open the browser: {e}"))?;
         if status.success() {
