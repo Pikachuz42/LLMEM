@@ -15,11 +15,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod dashboard;
+mod dialog;
+mod engine;
+mod library;
 mod live;
+mod removal;
+mod saved;
 mod shell;
+mod transfer;
+mod transition;
 
 use live::{Live, Observation};
-use server::{DesktopPhase as Phase, DesktopTarget};
+use server::{DesktopPhase as Phase, DesktopSelection, DesktopTarget};
 use shell::Appearance;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -31,25 +38,24 @@ enum Tab {
     Logs,
 }
 
-#[derive(Clone)]
-struct VersionRow {
-    version: String,
-    path: String,
-    active: bool,
-}
-
 enum Msg {
     Log(String),
     Progress(u64, u64),
     Done { ok: bool, result: String },
     Status(Box<Observation>),
     Gpu(Instant, Option<sys::Gpu>),
-    Saved(Value),
+    Saved(Value, saved::SavedDrafts),
     LogTail(Vec<String>),
-    Versions(Vec<VersionRow>),
-    Installed(Vec<models::InstalledPack>),
-    Latest(Result<String, String>),
-    Remote(Result<Vec<models::RepoEntry>, String>),
+    Versions(engine::Inventory),
+    Installed(library::Inventory),
+    Latest(u64, Result<String, String>),
+    RunningVersion(Box<server::DesktopOwner>, Option<String>),
+    Remote(u64, Result<Vec<models::RepoEntry>, String>),
+    DownloadReview(Result<dialog::Prompt<transfer::Review>, String>),
+    RemovalReview(Result<dialog::Prompt<models::Removal>, String>),
+    Transfer(transfer::Event),
+    Launched(Box<server::DesktopRun>),
+    Attempt(Box<transition::Attempt>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,11 +70,15 @@ enum Action {
     OpenUrl(String),
     Upgrade(Option<String>),
     CheckLatest,
-    UseEngine(String),
+    UseEngine(String, String, egui::Id),
     FetchRemote,
-    Download { repo: String, file: String },
-    UsePack(String),
-    RemovePack(String),
+    ReviewDownload {
+        repo: String,
+        file: models::HfFile,
+        opener: egui::Id,
+    },
+    UsePack(String, egui::Id),
+    RemovePack(String, egui::Id),
     SaveSettings,
     CreateConfig,
 }
@@ -94,14 +104,15 @@ pub struct App {
     process_failed: bool,
     copied: Option<(String, Instant)>,
     log_tail: Vec<String>,
-    versions: Vec<VersionRow>,
-    installed: Vec<models::InstalledPack>,
-    latest_tag: Option<String>,
-    latest_error: Option<String>,
-    remote: Vec<models::RepoEntry>,
-    remote_query: String,
-    remote_loaded: bool,
-    remote_error: Option<String>,
+    installed: Option<library::Inventory>,
+    engine: engine::Engine,
+    library: library::Library,
+    download_review: Option<dialog::Prompt<transfer::Review>>,
+    removal_review: Option<dialog::Prompt<models::Removal>>,
+    transfer: Option<transfer::Transfer>,
+    selection_prompt: Option<dialog::Prompt<transition::SelectionPrompt>>,
+    active_run: Option<server::DesktopRun>,
+    transition: Option<transition::Transition>,
 
     busy: Option<String>,
     progress: Option<(u64, u64)>,
@@ -133,8 +144,13 @@ pub struct App {
 impl App {
     fn new(config_override: Option<PathBuf>) -> Self {
         let cfg_path = config_override.unwrap_or_else(config::config_path);
-        let cfg_exists = cfg_path.exists();
-        let (cfg, cfg_error) = match config::load_config(Some(&cfg_path), false) {
+        let cfg_exists = !std::fs::symlink_metadata(&cfg_path)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        let (cfg, cfg_error) = match if cfg_exists {
+            saved::load(&cfg_path)
+        } else {
+            Ok(config::default_config())
+        } {
             Ok(cfg) => (cfg, None),
             Err(e) => (config::default_config(), Some(e)),
         };
@@ -153,21 +169,8 @@ impl App {
                 {
                     break;
                 }
-                let _ = tx.send(Msg::Installed(models::installed_packs(&cfg)));
-                let root = config::s(&cfg, "engines_dir");
-                let active = config::active_engine_dir(&cfg).ok().map(|p| show_path(&p));
-                let rows = upgrade::installed_engines(&root)
-                    .into_iter()
-                    .map(|(_, v, p)| {
-                        let real = show_path(&p);
-                        VersionRow {
-                            active: Some(&real) == active.as_ref(),
-                            version: v,
-                            path: real,
-                        }
-                    })
-                    .collect();
-                let _ = tx.send(Msg::Versions(rows));
+                let _ = tx.send(Msg::Installed(library::scan(&cfg)));
+                let _ = tx.send(Msg::Versions(engine::scan(&cfg)));
                 std::thread::sleep(Duration::from_secs(2));
             });
         }
@@ -203,14 +206,15 @@ impl App {
             process_failed: false,
             copied: None,
             log_tail: Vec::new(),
-            versions: Vec::new(),
-            installed: Vec::new(),
-            latest_tag: None,
-            latest_error: None,
-            remote: Vec::new(),
-            remote_query: String::new(),
-            remote_loaded: false,
-            remote_error: None,
+            installed: None,
+            engine: engine::Engine::default(),
+            library: library::Library::default(),
+            download_review: None,
+            removal_review: None,
+            transfer: None,
+            selection_prompt: None,
+            active_run: None,
+            transition: None,
             busy: None,
             progress: None,
             job_log: VecDeque::new(),
@@ -239,40 +243,85 @@ impl App {
 
     fn sync_settings(&mut self) {
         let cfg = self.cfg.clone();
-        self.s_port = config::i(&cfg, "port", 8080).to_string();
-        self.s_host = config::s(&cfg, "host");
-        let (wp, wh, wo) = config::web(&cfg);
-        self.s_web_port = wp.map(|p| p.to_string()).unwrap_or_default();
-        self.s_web_host = wh;
-        self.s_web_open = wo;
-        self.s_alias = config::s(&cfg, "model_alias");
-        self.s_ctx = cfg
-            .get("engine_args")
-            .and_then(|a| a.get("max-context"))
-            .map(|v| v.to_string())
-            .unwrap_or_default();
-        self.s_kv = cfg
-            .get("engine_args")
-            .and_then(|a| a.get("kv"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("int8")
-            .to_string();
-        self.s_ple = cfg
-            .get("engine_args")
-            .and_then(|a| a.get("ple-io"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("ram")
-            .to_string();
-        self.s_engines_dir = config::s(&cfg, "engines_dir");
-        self.s_engine_dir = config::s(&cfg, "engine_dir");
-        self.s_models_dir = config::s(&cfg, "models_dir");
-        self.s_model_pack = config::s(&cfg, "model_pack");
+        self.sync_clean_fields(None, &cfg, &[]);
         if self.i_engines_dir.is_empty() {
             self.i_engines_dir = self.s_engines_dir.clone();
         }
         if self.i_models_dir.is_empty() {
             self.i_models_dir = self.s_models_dir.clone();
         }
+    }
+
+    fn sync_clean_fields(
+        &mut self,
+        previous: Option<&Value>,
+        cfg: &Value,
+        committed: &[(&str, String)],
+    ) {
+        let old = previous.map(saved::text_fields);
+        let inputs = [
+            &mut self.s_port,
+            &mut self.s_host,
+            &mut self.s_web_port,
+            &mut self.s_web_host,
+            &mut self.s_alias,
+            &mut self.s_ctx,
+            &mut self.s_kv,
+            &mut self.s_ple,
+            &mut self.s_engines_dir,
+            &mut self.s_engine_dir,
+            &mut self.s_models_dir,
+            &mut self.s_model_pack,
+        ];
+        for (index, (input, (key, current))) in
+            inputs.into_iter().zip(saved::text_fields(cfg)).enumerate()
+        {
+            if old.as_ref().is_none_or(|fields| *input == fields[index].1)
+                || committed
+                    .iter()
+                    .any(|(k, draft)| *k == key && input == draft)
+            {
+                *input = current;
+            }
+        }
+        if previous.is_none_or(|cfg| self.s_web_open == config::web(cfg).2) {
+            self.s_web_open = config::web(cfg).2;
+        }
+    }
+
+    fn settings_edits(&self) -> Result<Vec<(&'static str, Value, String)>, String> {
+        let entries = [
+            &self.s_port,
+            &self.s_host,
+            &self.s_web_port,
+            &self.s_web_host,
+            &self.s_alias,
+            &self.s_ctx,
+            &self.s_kv,
+            &self.s_ple,
+            &self.s_engines_dir,
+            &self.s_engine_dir,
+            &self.s_models_dir,
+            &self.s_model_pack,
+        ];
+        let parsed = self.settings_fields()?;
+        let mut edits: Vec<_> = saved::text_fields(&self.cfg)
+            .into_iter()
+            .zip(entries)
+            .filter(|((_, old), draft)| old != *draft)
+            .filter_map(|((key, _), draft)| {
+                let value = config::get_dotted(&parsed, key)?.clone();
+                Some((key, value, draft.clone()))
+            })
+            .collect();
+        if self.s_web_open != config::web(&self.cfg).2 {
+            edits.push((
+                "web.open",
+                json!(self.s_web_open),
+                self.s_web_open.to_string(),
+            ));
+        }
+        Ok(edits)
     }
 
     fn start_job<F>(&mut self, label: &str, job: F)
@@ -322,35 +371,46 @@ impl App {
             );
             return;
         }
-        let cfg = self.cfg.clone();
+        let path = self.cfg_path.clone();
         let label = match action {
             ProcessAction::Start => "Launching Basalt",
             ProcessAction::Stop => "Stopping Basalt",
             ProcessAction::Restart => "Restarting Basalt",
         };
         self.live.invalidate();
+        if action != ProcessAction::Stop {
+            self.transition = None;
+        }
         self.process_job = Some(action);
         self.process_failed = false;
         self.copied = None;
-        self.start_job(label, move |_| {
-            if action == ProcessAction::Start {
-                server::desktop_start(&cfg, &target)?;
-            } else {
-                server::desktop_stop(
+        self.start_job(label, move |tx| {
+            let run = match action {
+                ProcessAction::Start => server::desktop_start(&saved::load(&path)?, &target)?,
+                ProcessAction::Restart => server::desktop_restart(
+                    &saved::load(&path)?,
                     &owner.ok_or("No verified owner")?,
-                    (action == ProcessAction::Restart).then_some(&cfg),
-                )?;
-            }
-            Ok(if action == ProcessAction::Stop {
-                "Basalt stopped"
-            } else {
-                "Basalt launched; waiting for health"
-            }
-            .into())
+                )?,
+                ProcessAction::Stop => {
+                    server::desktop_stop(&owner.ok_or("No verified owner")?)?;
+                    return Ok("Basalt stopped".into());
+                }
+            };
+            let _ = tx.send(Msg::Launched(Box::new(run)));
+            Ok("Basalt launched; waiting for health".into())
         });
     }
 
+    fn has_prompt(&self) -> bool {
+        self.download_review.is_some()
+            || self.selection_prompt.is_some()
+            || self.removal_review.is_some()
+    }
+
     fn run_action(&mut self, a: Action) {
+        if self.has_prompt() {
+            return;
+        }
         match a {
             Action::Process(action) => self.run_process(action),
             Action::OpenUrl(url) => {
@@ -365,9 +425,9 @@ impl App {
                 }
             }
             Action::Upgrade(version) => {
-                let cfg0 = self.cfg.clone();
                 let cfg_path = self.cfg_path.clone();
                 self.start_job("Installing engine", move |tx| {
+                    let cfg = saved::load(&cfg_path)?;
                     let lt = tx.clone();
                     let mut log = move |s: &str| {
                         let _ = lt.send(Msg::Log(s.to_string()));
@@ -376,164 +436,77 @@ impl App {
                     let mut prog = move |d, t| {
                         let _ = pt.send(Msg::Progress(d, t));
                     };
-                    let (info, target) = upgrade::install_release(
-                        &cfg0,
+                    let (info, _) = upgrade::install_desktop_release(
+                        &cfg,
                         version.as_deref(),
-                        false,
                         &mut log,
                         &mut prog,
                     )?;
-                    let mut cfg = cfg0.clone();
-                    cfg["engine_dir"] = json!(show_path(&target));
-                    save_desktop_config(&tx, &cfg_path, cfg)?;
                     let vs = info
                         .version
                         .map(releases::version_str)
                         .unwrap_or_else(|| info.tag.clone());
                     Ok(format!(
-                        "Installed Basalt {vs} and selected it for next start"
+                        "Basalt {vs} is installed. No server process changed."
                     ))
                 });
             }
-            Action::CheckLatest => {
-                let repo = {
-                    let r = config::s(&self.cfg, "github_repo");
-                    if r.is_empty() {
-                        config::DEFAULT_GITHUB_REPO.to_string()
-                    } else {
-                        r
-                    }
-                };
-                let tx = self.tx.clone();
-                self.latest_error = None;
-                std::thread::spawn(move || {
-                    let res = releases::latest_release(&repo)
-                        .map(|r| r.tag)
-                        .map_err(|e| e.to_string());
-                    let _ = tx.send(Msg::Latest(res));
-                });
+            Action::CheckLatest => self.check_latest(),
+            Action::UseEngine(path, version, opener) => self.choose_selection(
+                DesktopSelection::Engine(path.into()),
+                format!("Basalt {version}"),
+                opener,
+            ),
+            Action::FetchRemote => self.fetch_catalog(),
+            Action::ReviewDownload { repo, file, opener } => {
+                self.review_download(repo, file, opener)
             }
-            Action::UseEngine(path) => {
-                let mut cfg = self.cfg.clone();
-                cfg["engine_dir"] = json!(path);
-                self.save_fields(cfg, "Engine selected for next start");
+            Action::UsePack(path, opener) => {
+                let name = crate::net::file_name(std::path::Path::new(&path));
+                self.choose_selection(DesktopSelection::Pack(path.into()), name, opener);
             }
-            Action::FetchRemote => {
-                let author = {
-                    let a = config::s(&self.cfg, "hf_author");
-                    if a.is_empty() {
-                        "jesdga".to_string()
-                    } else {
-                        a
-                    }
-                };
-                let query = {
-                    let q = self.remote_query.trim().to_string();
-                    if q.is_empty() {
-                        None
-                    } else {
-                        Some(q)
-                    }
-                };
-                let tx = self.tx.clone();
-                self.remote_error = None;
-                std::thread::spawn(move || {
-                    let res = (|| -> Result<Vec<models::RepoEntry>, String> {
-                        let repos = models::hf_list_repos(&author, query.as_deref())?;
-                        let mut out = Vec::new();
-                        for mut r in repos.into_iter().take(15) {
-                            r.files = models::hf_repo_files(&r.repo)?;
-                            out.push(r);
-                        }
-                        Ok(out)
-                    })();
-                    let _ = tx.send(Msg::Remote(res));
-                });
-            }
-            Action::Download { repo, file } => {
-                let cfg = self.cfg.clone();
-                self.tab = Tab::Models;
-                self.start_job("Downloading model pack", move |tx| {
-                    let lt = tx.clone();
-                    let mut log = move |s: &str| {
-                        let _ = lt.send(Msg::Log(s.to_string()));
-                    };
-                    let pt = tx.clone();
-                    let mut prog = move |d, t| {
-                        let _ = pt.send(Msg::Progress(d, t));
-                    };
-                    let dest =
-                        models::install_pack(&cfg, &repo, Some(&file), true, &mut log, &mut prog)?;
-                    Ok(format!("Downloaded {}", dest.display()))
-                });
-            }
-            Action::UsePack(path) => {
-                let cfg0 = self.cfg.clone();
-                let cfg_path = self.cfg_path.clone();
-                self.start_job("Saving model selection", move |tx| {
-                    let mut cfg = cfg0.clone();
-                    let models_dir = config::s(&cfg, "models_dir");
-                    let real =
-                        std::fs::canonicalize(&path).unwrap_or_else(|_| PathBuf::from(&path));
-                    let models_real = std::fs::canonicalize(&models_dir)
-                        .unwrap_or_else(|_| PathBuf::from(&models_dir));
-                    let pack_val = if real.parent() == Some(models_real.as_path()) {
-                        real.file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_default()
-                    } else {
-                        real.to_string_lossy().to_string()
-                    };
-                    cfg["model_pack"] = json!(pack_val);
-                    save_desktop_config(&tx, &cfg_path, cfg)?;
-                    Ok(format!("Selected for next start: {pack_val}"))
-                });
-            }
-            Action::RemovePack(path) => {
-                let view = self.live.view(Instant::now());
-                if !view.snapshot.is_some_and(|s| s.can_start) {
-                    self.report_error(
-                        "Stop the server and verify it is idle before removing packs.".into(),
-                    );
-                    return;
+            Action::RemovePack(path, opener) => self.review_removal(path, opener),
+            Action::SaveSettings => match self.settings_edits() {
+                Ok(edits) => {
+                    let path = self.cfg_path.clone();
+                    let ports_changed = edits
+                        .iter()
+                        .any(|(k, _, _)| matches!(*k, "port" | "web.port"));
+                    let drafts = edits
+                        .iter()
+                        .map(|(k, _, text)| (*k, text.clone()))
+                        .collect();
+                    self.start_job("Saving configuration", move |tx| {
+                        saved::edit_drafts(&tx, &path, drafts, |cfg| {
+                            for (key, value, _) in edits {
+                                config::set_dotted(cfg, key, value);
+                            }
+                            if ports_changed {
+                                let port = config::i(cfg, "port", 8080);
+                                if config::web(cfg).0.map(i64::from) == Some(port) {
+                                    return Err(format!(
+                                        "web port must differ from the API port ({port})"
+                                    ));
+                                }
+                            }
+                            Ok(())
+                        })?;
+                        Ok("Settings saved for next start".into())
+                    });
                 }
-                let target = view.target.clone();
-                let cfg = self.cfg.clone();
-                self.start_job("Removing model pack", move |tx| {
-                    let lt = tx.clone();
-                    let mut log = move |s: &str| {
-                        let _ = lt.send(Msg::Log(s.to_string()));
-                    };
-                    let rc = server::with_desktop_idle(&target, &cfg, || {
-                        models::remove_pack(&cfg, &path, true, false, &mut log)
-                    })?;
-                    Ok(if rc == 0 {
-                        "Removed".to_string()
-                    } else {
-                        "Not removed".to_string()
-                    })
-                });
-            }
-            Action::SaveSettings => match self.settings_fields() {
-                Ok(cfg) => self.save_fields(cfg, "Settings saved for next start"),
                 Err(e) => self.report_error(e),
             },
             Action::CreateConfig => match self.init_fields() {
-                Ok(cfg) => self.save_fields(cfg, "Configuration created"),
+                Ok(cfg) => {
+                    let path = self.cfg_path.clone();
+                    self.start_job("Creating configuration", move |tx| {
+                        saved::create(&tx, &path, &cfg)?;
+                        Ok("Configuration created".into())
+                    });
+                }
                 Err(e) => self.report_error(e),
             },
         }
-    }
-
-    fn save_fields(&mut self, cfg: Value, result: &'static str) {
-        if self.cfg_error.is_some() {
-            return;
-        }
-        let path = self.cfg_path.clone();
-        self.start_job("Saving configuration", move |tx| {
-            save_desktop_config(&tx, &path, cfg)?;
-            Ok(result.into())
-        });
     }
 
     fn settings_fields(&self) -> Result<Value, String> {
@@ -549,9 +522,6 @@ impl App {
             Value::Null
         } else {
             let p = crate::cli::port_number(&self.s_web_port)?;
-            if p == port {
-                return Err(format!("web port must differ from the API port ({p})"));
-            }
             json!(p)
         };
         let web_host = if self.s_web_host.trim().is_empty() {
@@ -620,6 +590,9 @@ impl App {
                         Some(ok)
                     };
                     if process.is_some() {
+                        if ok && process == Some(ProcessAction::Stop) {
+                            self.active_run = None;
+                        }
                         self.process_failed = !ok;
                         self.live.invalidate();
                         self.next_poll = Instant::now();
@@ -635,41 +608,50 @@ impl App {
                     }
                 }
                 Msg::Gpu(at, value) => self.gpu = value.map(|gpu| (at, gpu)),
-                Msg::Saved(cfg) => self.saved(cfg),
+                Msg::Saved(cfg, drafts) => self.saved(cfg, &drafts),
+                Msg::Launched(run) => self.active_run = Some(*run),
+                Msg::Attempt(attempt) => self.receive_attempt(*attempt),
                 Msg::LogTail(lines) => self.log_tail = lines,
-                Msg::Versions(rows) => self.versions = rows,
-                Msg::Installed(packs) => self.installed = packs,
-                Msg::Latest(res) => match res {
-                    Ok(tag) => {
-                        self.latest_tag = Some(tag);
-                        self.latest_error = None;
+                Msg::Versions(rows) => self.engine.inventory = Some(rows),
+                Msg::Installed(packs) => self.installed = Some(packs),
+                Msg::Latest(revision, res) => self.engine.receive_latest(revision, res),
+                Msg::RunningVersion(owner, res) => self.engine.receive_running(*owner, res),
+                Msg::Remote(request, res) => self.library.receive(request, res),
+                Msg::DownloadReview(result) => {
+                    self.busy = None;
+                    match result {
+                        Ok(prompt) => self.download_review = Some(prompt),
+                        Err(e) => self.report_error(e),
                     }
-                    Err(e) => {
-                        self.latest_error = Some(e);
+                }
+                Msg::RemovalReview(result) => {
+                    self.busy = None;
+                    match result {
+                        Ok(prompt) => self.removal_review = Some(prompt),
+                        Err(e) => self.report_error(e),
                     }
-                },
-                Msg::Remote(res) => match res {
-                    Ok(repos) => {
-                        self.remote = repos;
-                        self.remote_loaded = true;
-                        self.remote_error = None;
+                }
+                Msg::Transfer(event) => {
+                    if let Some(transfer) = &mut self.transfer {
+                        transfer.receive(event);
+                        if !transfer.running() {
+                            self.busy = None;
+                        }
                     }
-                    Err(e) => {
-                        self.remote_error = Some(e);
-                    }
-                },
+                }
             }
         }
     }
 
-    fn saved(&mut self, cfg: Value) {
-        // A background selection updates saved values, not an unrelated settings draft.
-        if self.s_engine_dir == config::s(&self.cfg, "engine_dir") {
-            self.s_engine_dir = config::s(&cfg, "engine_dir");
+    fn saved(&mut self, cfg: Value, drafts: &[(&str, String)]) {
+        if self.cfg.get("github_repo") != cfg.get("github_repo") {
+            self.engine.reset_latest();
         }
-        if self.s_model_pack == config::s(&self.cfg, "model_pack") {
-            self.s_model_pack = config::s(&cfg, "model_pack");
+        if self.cfg.get("hf_author") != cfg.get("hf_author") {
+            self.library.reset();
         }
+        let previous = self.cfg.clone();
+        self.sync_clean_fields(Some(&previous), &cfg, drafts);
         self.cfg = cfg;
         if let Ok(mut shared) = self.shared.lock() {
             *shared = self.cfg.clone();
@@ -722,10 +704,26 @@ impl App {
     // ------------------------------------------------------------ drawing
 
     fn draw_bottom(&mut self, ctx: &egui::Context) {
-        if self.process_job.is_some() || (self.busy.is_none() && self.last_done_ok.is_none()) {
+        if self.transfer.is_none()
+            && self.transition.is_none()
+            && (self.process_job.is_some() || (self.busy.is_none() && self.last_done_ok.is_none()))
+        {
             return;
         }
         egui::TopBottomPanel::bottom("jobs").show(ctx, |ui| {
+            self.draw_transition(ui);
+            if let Some(job) = &self.transfer {
+                job.draw(ui);
+                if job.running() || self.process_job.is_some() {
+                    return;
+                }
+            }
+            if matches!(
+                self.transition,
+                Some(transition::Transition::Working(_) | transition::Transition::Waiting { .. })
+            ) {
+                return;
+            }
             if let Some(b) = &self.busy {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -829,187 +827,6 @@ impl App {
         {
             actions.push(Action::CreateConfig);
         }
-    }
-
-    fn draw_engine(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        let busy = self.busy.is_some();
-        ui.heading("Engine");
-        ui.label("Install or upgrade the Basalt engine from GitHub releases, then pick which installed version runs.");
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(!busy, egui::Button::new("Check latest release"))
-                .clicked()
-            {
-                actions.push(Action::CheckLatest);
-            }
-            if let Some(tag) = self.latest_tag.clone() {
-                ui.label(egui::RichText::new(format!("latest: {tag}")).strong());
-                if ui
-                    .add_enabled(!busy, egui::Button::new(format!("Install {tag}")))
-                    .clicked()
-                {
-                    actions.push(Action::Upgrade(None));
-                }
-            } else if !busy {
-                ui.label(egui::RichText::new("not checked yet").weak());
-            }
-            if let Some(e) = &self.latest_error {
-                ui.label(
-                    egui::RichText::new(format!("check failed: {e}"))
-                        .color(shell::Palette::of(ui).danger),
-                );
-            }
-        });
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label("Install version:");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.s_install_version)
-                    .desired_width(130.0)
-                    .hint_text("latest (or v0.8.0)"),
-            );
-            if ui
-                .add_enabled(!busy, egui::Button::new("Install"))
-                .clicked()
-            {
-                let v = self.s_install_version.trim().to_string();
-                actions.push(Action::Upgrade(if v.is_empty() { None } else { Some(v) }));
-            }
-        });
-        ui.add_space(12.0);
-        ui.label(egui::RichText::new("Installed versions").strong());
-        if self.versions.is_empty() {
-            ui.label(egui::RichText::new("(none)").weak());
-        }
-        for row in self.versions.clone() {
-            ui.horizontal_wrapped(|ui| {
-                let mark = if row.active { "● " } else { "○ " };
-                ui.monospace(format!("{mark}{}", row.version));
-                ui.label(egui::RichText::new(&row.path).weak().small());
-                if row.active {
-                    ui.label(egui::RichText::new("Selected").color(shell::Palette::of(ui).ready));
-                } else if ui
-                    .add_enabled(!busy, egui::Button::new("Use next start"))
-                    .clicked()
-                {
-                    actions.push(Action::UseEngine(row.path.clone()));
-                }
-            });
-        }
-    }
-
-    fn draw_models(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        let busy = self.busy.is_some();
-        ui.heading("Model packs");
-        ui.label("Download compatible .basalt packs from Hugging Face (verified against the published sha256), and choose which one the server loads.");
-        ui.add_space(8.0);
-
-        ui.label(egui::RichText::new("Installed").strong());
-        if self.installed.is_empty() {
-            ui.label(
-                egui::RichText::new(format!("(none in {})", config::s(&self.cfg, "models_dir")))
-                    .weak(),
-            );
-        }
-        for p in self.installed.clone() {
-            ui.horizontal_wrapped(|ui| {
-                let mark = if p.active { "● " } else { "○ " };
-                ui.monospace(format!("{mark}{}", p.name));
-                ui.label(format!(
-                    "{:.2} GiB",
-                    p.size_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
-                ));
-                if p.active {
-                    ui.label(egui::RichText::new("Selected").color(shell::Palette::of(ui).ready));
-                } else if ui
-                    .add_enabled(!busy, egui::Button::new("Use next start"))
-                    .clicked()
-                {
-                    actions.push(Action::UsePack(p.path.clone()));
-                }
-                let can_remove = !p.active
-                    && !busy
-                    && self
-                        .live
-                        .view(Instant::now())
-                        .snapshot
-                        .is_some_and(|s| s.can_start);
-                if ui
-                    .add_enabled(can_remove, egui::Button::new("Remove"))
-                    .clicked()
-                {
-                    actions.push(Action::RemovePack(p.path.clone()));
-                }
-            });
-        }
-
-        ui.add_space(12.0);
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Hugging Face catalog").strong());
-            ui.label("search:");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.remote_query)
-                    .desired_width(150.0)
-                    .hint_text("qwen4, inkling..."),
-            );
-            if ui.button("Fetch catalog").clicked() {
-                actions.push(Action::FetchRemote);
-            }
-        });
-        if let Some(e) = &self.remote_error {
-            ui.label(
-                egui::RichText::new(format!("fetch failed: {e}"))
-                    .color(shell::Palette::of(ui).danger),
-            );
-        }
-        if !self.remote_loaded {
-            ui.label(
-                egui::RichText::new(
-                    "press Fetch catalog to list repos and files from Hugging Face",
-                )
-                .weak(),
-            );
-            return;
-        }
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for repo in &self.remote {
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(&repo.repo).strong());
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} downloads, {} likes",
-                                repo.downloads, repo.likes
-                            ))
-                            .weak()
-                            .small(),
-                        );
-                    });
-                    for f in &repo.files {
-                        ui.horizontal(|ui| {
-                            ui.add_space(14.0);
-                            ui.monospace(&f.name);
-                            ui.label(format!(
-                                "{:.2} GiB",
-                                f.size.unwrap_or(0) as f64 / (1024.0 * 1024.0 * 1024.0)
-                            ));
-                            if ui
-                                .add_enabled(!busy, egui::Button::new("Download"))
-                                .clicked()
-                            {
-                                actions.push(Action::Download {
-                                    repo: repo.repo.clone(),
-                                    file: f.name.clone(),
-                                });
-                            }
-                        });
-                    }
-                }
-            });
     }
 
     fn draw_settings(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
@@ -1181,15 +998,6 @@ fn show_path(p: &std::path::Path) -> String {
     }
 }
 
-fn save_desktop_config(tx: &Sender<Msg>, path: &std::path::Path, cfg: Value) -> Result<(), String> {
-    if path.exists() {
-        config::load_config(Some(path), true)?;
-    }
-    config::save_config(&cfg, Some(path))?;
-    let _ = tx.send(Msg::Saved(cfg));
-    Ok(())
-}
-
 fn gib(bytes: u64) -> String {
     if bytes >= 1024 * 1024 * 1024 {
         format!("{:.2} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
@@ -1201,10 +1009,15 @@ fn gib(bytes: u64) -> String {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain();
+        self.settle_transition(Instant::now());
         self.poll_health(ctx);
+        self.poll_running_version();
         self.draw_navigation(ctx);
         self.draw_bottom(ctx);
         self.draw_central(ctx);
+        self.draw_download_review(ctx);
+        self.draw_selection_prompt(ctx);
+        self.draw_removal(ctx);
         ctx.request_repaint_after(Duration::from_millis(150));
     }
 
@@ -1242,6 +1055,75 @@ pub fn run(config_override: Option<PathBuf>) -> Result<i32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn model_labels(app: &mut App) -> Vec<String> {
+        let ctx = egui::Context::default();
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(640.0, 560.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.draw_models(ui, &mut Vec::new()));
+            },
+        )
+        .shapes
+        .into_iter()
+        .filter_map(|shape| match shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        })
+        .collect()
+    }
+
+    #[test]
+    fn engine_leads_with_running_and_selected_versions_not_install() {
+        let mut app = App::new(Some(std::env::temp_dir().join("engine-view-missing.json")));
+        let now = Instant::now();
+        app.live.accept(ready_reply(&app.live, now), now);
+        let ctx = egui::Context::default();
+        shell::install(&ctx);
+        let labels: Vec<_> = ctx
+            .run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.draw_engine(ui, &mut Vec::new()));
+            })
+            .shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        let running = labels
+            .iter()
+            .position(|s| s == "Running")
+            .expect("show the running version first");
+        let selected = labels
+            .iter()
+            .position(|s| s == "Selected for next start")
+            .unwrap();
+        let installed = labels
+            .iter()
+            .position(|s| s == "Installed versions")
+            .unwrap();
+        assert!(running < selected && selected < installed);
+        assert_eq!(labels[running + 1], "Unknown · External");
+    }
+
+    #[test]
+    fn models_open_on_installed_without_catalog_controls() {
+        let mut app = App::new(Some(std::env::temp_dir().join("models-view-missing.json")));
+        let labels = model_labels(&mut app);
+        assert!(
+            labels.iter().any(|s| s == "Discover"),
+            "Discover is a separate tab: {labels:?}"
+        );
+        assert!(labels.iter().any(|s| s == "No model packs installed."));
+        assert!(!labels.iter().any(|s| s.contains("Fetch catalog")));
+    }
 
     #[test]
     fn gib_formats() {
@@ -1469,7 +1351,10 @@ mod tests {
             assert!(app.busy.is_none() && app.process_job.is_none());
             assert_eq!(app.last_done_ok, Some(false));
         }
-        app.run_action(Action::RemovePack(beta.to_string_lossy().into_owned()));
+        app.run_action(Action::RemovePack(
+            beta.to_string_lossy().into_owned(),
+            egui::Id::new("test-remove"),
+        ));
         assert!(app.busy.is_none() && beta.is_file());
         let done = |app: &mut App| {
             let deadline = Instant::now() + Duration::from_secs(2);
@@ -1481,13 +1366,24 @@ mod tests {
             assert_eq!(app.last_done_ok, Some(true));
         };
         app.s_port = "8124".into();
-        app.run_action(Action::UsePack(beta.to_string_lossy().into_owned()));
+        let opener = egui::Id::new("test-selection");
+        app.run_action(Action::UsePack(beta.to_string_lossy().into_owned(), opener));
+        assert!(app.selection_prompt.take().is_some());
+        app.defer(DesktopSelection::Pack(beta));
         done(&mut app);
         assert_eq!(app.s_port, "8124");
         assert_eq!(app.s_model_pack, "beta.basalt");
+        let engine = root.join("next-engine");
+        let binary = sys::engine_binary(&engine);
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        std::fs::write(&binary, b"synthetic placeholder").unwrap();
         app.run_action(Action::UseEngine(
-            root.join("next-engine").to_string_lossy().into_owned(),
+            engine.to_string_lossy().into_owned(),
+            "v0.2.0".into(),
+            opener,
         ));
+        assert!(app.selection_prompt.take().is_some());
+        app.defer(DesktopSelection::Engine(engine));
         done(&mut app);
         app.run_action(Action::SaveSettings);
         done(&mut app);
@@ -1499,5 +1395,142 @@ mod tests {
             "http://127.0.0.1:8123/v1"
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn idle_use_does_not_start_and_settings_save_checks_current_ports() {
+        let root = std::env::temp_dir().join("m4-idle");
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("explicit.json");
+        let cfg = json!({"host":"127.0.0.1", "port":8123,"models_dir":root});
+        config::save_config(&cfg, Some(&path)).unwrap();
+        let beta = root.join("beta.basalt");
+        std::fs::write(&beta, b"b").unwrap();
+        let mut app = App::new(Some(path.clone()));
+        let now = Instant::now();
+        let mut reply = ready_reply(&app.live, now);
+        reply.snapshot = server::DesktopSnapshot {
+            phase: Phase::Stopped,
+            can_start: true,
+            ..Default::default()
+        };
+        app.live.accept(reply, now);
+        let finish = |app: &mut App| {
+            let until = Instant::now() + Duration::from_secs(2);
+            while app.busy.is_some() && Instant::now() < until {
+                app.drain();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(app.busy.is_none() && app.process_job.is_none() && app.active_run.is_none());
+        };
+        app.s_ctx = "8 192".into(); // An unrelated draft, never part of selection.
+        app.run_action(Action::UsePack(
+            beta.to_string_lossy().into_owned(),
+            egui::Id::new("beta"),
+        ));
+        finish(&mut app);
+        assert!(app.selection_prompt.is_none());
+        assert_eq!(app.s_model_pack, "beta.basalt");
+        assert_eq!(app.s_ctx, "8 192");
+
+        let mut current = app.cfg.clone();
+        current["port"] = json!(8124);
+        current["retained"] = json!({"future": true});
+        config::save_config(&current, Some(&path)).unwrap();
+        app.s_web_port = "8124".into();
+        app.run_action(Action::SaveSettings);
+        finish(&mut app);
+        assert_eq!(
+            app.last_done_ok,
+            Some(false),
+            "the effect must reject a new bind collision"
+        );
+        assert_eq!(saved::load(&path).unwrap(), current);
+
+        app.s_web_port = "8125".into();
+        app.run_action(Action::SaveSettings);
+        finish(&mut app);
+        assert_eq!(app.last_done_ok, Some(true));
+        assert_eq!(app.s_port, "8124", "a clean field tracks the saved edit");
+        assert_eq!(app.s_ctx, "8192", "a committed draft becomes clean");
+        let saved = saved::load(&path).unwrap();
+        assert_eq!(saved["model_pack"], "beta.basalt");
+        assert_eq!(saved["web"]["port"], 8125);
+        assert_eq!(saved["retained"], current["retained"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn desktop_confirmation_can_measure_its_first_frame_before_taking_focus() {
+        let ctx = egui::Context::default();
+        shell::install(&ctx);
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                assert_eq!(
+                    dialog::confirm(
+                        ctx,
+                        "Remove this file?",
+                        |_| {},
+                        &[("Cancel", true, false), ("Remove file", true, true),]
+                    ),
+                    None,
+                    "opening a confirmation must neither panic nor choose an action",
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn model_use_while_live_requires_a_choice_before_saving() {
+        let root = std::env::temp_dir().join("m4-consent");
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("explicit.json");
+        let beta = root.join("beta.basalt");
+        std::fs::write(&beta, b"b").unwrap();
+        config::save_config(
+            &json!({"models_dir":root,"model_pack":"alpha.basalt"}),
+            Some(&path),
+        )
+        .unwrap();
+        let mut app = App::new(Some(path.clone()));
+        let now = Instant::now();
+        app.live.accept(ready_reply(&app.live, now), now);
+        app.run_action(Action::UsePack(
+            beta.to_string_lossy().into_owned(),
+            egui::Id::new("test-model-use"),
+        ));
+        assert!(
+            app.busy.is_none(),
+            "opening a live selection must not start a save worker"
+        );
+        assert_eq!(
+            config::load_config(Some(&path), true).unwrap()["model_pack"],
+            "alpha.basalt"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn desktop_save_does_not_overwrite_a_non_object_config() {
+        let path = std::env::temp_dir().join("m4-malformed.json");
+        std::fs::write(&path, "[]").unwrap();
+        let (tx, _) = channel();
+        assert!(
+            saved::edit(&tx, &path, |cfg| {
+                cfg["model_pack"] = json!("beta.basalt");
+                Ok(())
+            })
+            .is_err(),
+            "a non-object is malformed, not default settings"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[]");
+        let malformed = r#"{"models_dir":["not a path"],"model_pack":"alpha.basalt"}"#;
+        std::fs::write(&path, malformed).unwrap();
+        assert!(
+            saved::edit(&tx, &path, |_| Ok(())).is_err(),
+            "invalid field types are not default settings"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), malformed);
+        std::fs::remove_file(path).unwrap();
     }
 }

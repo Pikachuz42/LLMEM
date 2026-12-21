@@ -93,7 +93,7 @@ fn extract_zip(archive: &Path, tmp: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn extract_targz(archive: &Path, tmp: &Path) -> Result<(), String> {
+fn extract_targz(archive: &Path, tmp: &Path, desktop: bool) -> Result<(), String> {
     let file =
         File::open(archive).map_err(|e| format!("cannot open {}: {e}", archive.display()))?;
     let dec = flate2::read::GzDecoder::new(file);
@@ -113,9 +113,13 @@ fn extract_targz(archive: &Path, tmp: &Path) -> Result<(), String> {
             }
         }
         let out_path = tmp.join(&path);
-        if entry.header().entry_type().is_dir() {
+        let kind = entry.header().entry_type();
+        if kind.is_dir() {
             fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
         } else {
+            if desktop && !kind.is_file() {
+                return Err(format!("Unsupported archive member: {}", path.display()));
+            }
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
@@ -129,14 +133,37 @@ fn extract_targz(archive: &Path, tmp: &Path) -> Result<(), String> {
 
 /// Extract a release archive so its contents end up directly in `target` (single root folder flattened).
 pub fn extract_archive(archive: &Path, target: &Path) -> Result<(), String> {
-    let parent = target.parent().ok_or("target has no parent directory")?;
+    extract(archive, target, false)
+}
+
+fn require_vacant(target: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(target) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Cannot check {}: {e}", target.display())),
+        Ok(_) => Err(format!(
+            "Not replacing the existing path {}",
+            target.display()
+        )),
+    }
+}
+
+fn staging_dir(parent: &Path) -> Result<PathBuf, String> {
     fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let tmp = parent.join(format!(".basman-{}-{nanos}", std::process::id()));
-    fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    fs::create_dir(&tmp).map_err(|e| e.to_string())?;
+    Ok(tmp)
+}
+
+fn extract(archive: &Path, target: &Path, desktop: bool) -> Result<(), String> {
+    let parent = target.parent().ok_or("target has no parent directory")?;
+    if desktop {
+        require_vacant(target)?;
+    }
+    let tmp = staging_dir(parent)?;
     let result = (|| -> Result<(), String> {
         let name = archive
             .file_name()
@@ -145,7 +172,7 @@ pub fn extract_archive(archive: &Path, target: &Path) -> Result<(), String> {
         if name.ends_with(".zip") {
             extract_zip(archive, &tmp)?;
         } else {
-            extract_targz(archive, &tmp)?;
+            extract_targz(archive, &tmp, desktop)?;
         }
         let entries: Vec<PathBuf> = fs::read_dir(&tmp)
             .map_err(|e| e.to_string())?
@@ -157,7 +184,12 @@ pub fn extract_archive(archive: &Path, target: &Path) -> Result<(), String> {
         } else {
             tmp.clone()
         };
-        if target.exists() {
+        if desktop {
+            if !sys::engine_binary(&src).is_file() {
+                return Err("The archive did not contain the Basalt executable.".into());
+            }
+            require_vacant(target)?;
+        } else if target.exists() {
             fs::remove_dir_all(target)
                 .map_err(|e| format!("cannot replace {}: {e}", target.display()))?;
         }
@@ -248,6 +280,26 @@ pub fn install_release<L: FnMut(&str), P: FnMut(u64, u64)>(
     cfg: &Value,
     version: Option<&str>,
     force: bool,
+    log: L,
+    progress: P,
+) -> Result<(ReleaseInfo, PathBuf), String> {
+    install(cfg, version, force, false, log, progress)
+}
+
+pub(crate) fn install_desktop_release<L: FnMut(&str), P: FnMut(u64, u64)>(
+    cfg: &Value,
+    version: Option<&str>,
+    log: L,
+    progress: P,
+) -> Result<(ReleaseInfo, PathBuf), String> {
+    install(cfg, version, false, true, log, progress)
+}
+
+fn install<L: FnMut(&str), P: FnMut(u64, u64)>(
+    cfg: &Value,
+    version: Option<&str>,
+    force: bool,
+    desktop: bool,
     mut log: L,
     mut progress: P,
 ) -> Result<(ReleaseInfo, PathBuf), String> {
@@ -289,51 +341,76 @@ pub fn install_release<L: FnMut(&str), P: FnMut(u64, u64)>(
         ));
         return Ok((info, target));
     }
-    let dl = config::downloads_dir();
+    let dl = if desktop {
+        require_vacant(&target)?;
+        staging_dir(&config::downloads_dir())?
+    } else {
+        config::downloads_dir()
+    };
     let headers = releases::download_headers();
-    let path = net::download_to(
-        &asset.url,
-        &dl.join(&asset.name),
-        if asset.size > 0 {
-            Some(asset.size)
-        } else {
-            None
-        },
-        &headers,
-        &mut progress,
-    )?;
-    let digest = net::sha256_file(&path)?;
-    if let Some(check) = releases::sum_asset(&info.assets, &asset.name) {
-        let check_path = net::download_to(
-            &check.url,
-            &dl.join(&check.name),
-            if check.size > 0 {
-                Some(check.size)
+    let fetched = (|| {
+        let download_path = |name: &str| {
+            if desktop
+                && (name.is_empty()
+                    || name.contains(['/', '\\', ':'])
+                    || Path::new(name).file_name().and_then(|n| n.to_str()) != Some(name))
+            {
+                return Err("The release asset has an unsafe filename.".to_owned());
+            }
+            Ok(dl.join(name))
+        };
+        let path = net::download_to(
+            &asset.url,
+            &download_path(&asset.name)?,
+            if asset.size > 0 {
+                Some(asset.size)
             } else {
                 None
             },
             &headers,
-            |_, _| {},
+            &mut progress,
         )?;
-        let text = fs::read_to_string(&check_path).unwrap_or_default();
-        let expected = text
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if !expected.is_empty() && expected != digest {
-            return Err(format!(
-                "sha256 mismatch for {}: got {digest}, published {expected}",
-                asset.name
+        let digest = net::sha256_file(&path)?;
+        if let Some(check) = releases::sum_asset(&info.assets, &asset.name) {
+            let check_path = net::download_to(
+                &check.url,
+                &download_path(&check.name)?,
+                if check.size > 0 {
+                    Some(check.size)
+                } else {
+                    None
+                },
+                &headers,
+                |_, _| {},
+            )?;
+            let text = fs::read_to_string(&check_path).unwrap_or_default();
+            let expected = text
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if desktop && (expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Err("The published checksum is unreadable or invalid.".into());
+            }
+            if !expected.is_empty() && expected != digest {
+                return Err(format!(
+                    "sha256 mismatch for {}: got {digest}, published {expected}",
+                    asset.name
+                ));
+            }
+            log(&format!("sha256 verified: {digest}"));
+        } else {
+            log(&format!(
+                "sha256 {digest}  (no published checksum to compare against)"
             ));
         }
-        log(&format!("sha256 verified: {digest}"));
-    } else {
-        log(&format!(
-            "sha256 {digest}  (no published checksum to compare against)"
-        ));
+        extract(&path, &target, desktop)
+    })();
+    if desktop {
+        let _ = fs::remove_dir_all(&dl);
     }
-    extract_archive(&path, &target)?;
+    fetched?;
     if !sys::engine_binary(&target).exists() {
         return Err(format!(
             "archive did not contain bin/basalt: {}",
@@ -413,6 +490,14 @@ mod tests {
             z.finish().unwrap();
         }
         let target = tmp.join("engines").join("basalt-v0.8.0-windows-x64");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("untouched.txt"), b"keep").unwrap();
+        assert!(
+            extract(&arc, &target, true).is_err(),
+            "desktop install must refuse an occupied engine directory"
+        );
+        assert_eq!(fs::read(target.join("untouched.txt")).unwrap(), b"keep");
+        let _ = fs::remove_dir_all(&target);
         extract_archive(&arc, &target).unwrap();
         assert!(target.join("bin").join("basalt.exe").exists());
         assert!(target.join("README.md").exists());

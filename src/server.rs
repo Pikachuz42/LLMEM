@@ -653,6 +653,8 @@ struct DesktopLaunch {
     pack: String,
     started_secs: u64,
     timeout_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_spawn_router_mtime: Option<std::time::SystemTime>,
 }
 
 impl State {
@@ -705,6 +707,7 @@ fn read_desktop_state(path: &Path) -> Result<State, String> {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DesktopHealth {
     pub model: Option<String>,
+    pub version: Option<String>,
     pub stage: Option<String>,
     pub percent: Option<f64>,
     pub context: Option<u64>,
@@ -731,6 +734,9 @@ impl DesktopHealth {
         }
         Some(Self {
             model: text("model"),
+            version: text("engine_version")
+                .or_else(|| text("version"))
+                .and_then(|v| reported_basalt_version(&v)),
             stage: text("stage"),
             percent: v["percent"].as_f64().filter(|p| (0.0..=100.0).contains(p)),
             context: v["max_context"].as_u64(),
@@ -757,6 +763,13 @@ pub(crate) enum DesktopPhase {
 pub(crate) struct DesktopOwner {
     launch: DesktopLaunch,
     peer: SocketAddr,
+}
+
+impl DesktopOwner {
+    pub fn replay_known(&self, run: Option<&DesktopRun>) -> bool {
+        run.is_some_and(|r| r.launch == self.launch)
+            || self.launch.default_spawn_router_mtime.is_some()
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -995,21 +1008,77 @@ fn ensure_idle(path: &Path, seen: &DesktopTarget, next: &DesktopTarget) -> Resul
     Ok(())
 }
 
-pub(crate) fn with_desktop_idle<T>(
+pub(crate) fn with_desktop_pack_guard<T>(
     seen: &DesktopTarget,
     cfg: &Value,
-    effect: impl FnOnce() -> Result<T, String>,
+    effect: impl FnOnce(Option<&Path>) -> Result<T, String>,
 ) -> Result<T, String> {
     let path = config::state_path();
     let _lock = desktop_lock(&path)?;
-    ensure_idle(&path, seen, &DesktopTarget::from_config(cfg))?;
-    effect()
+    let state = read_desktop_state(&path)?;
+    let selected = DesktopTarget::from_config(cfg);
+    if state_inactive(&state) {
+        ensure_idle(&path, seen, &selected)?;
+        return effect(None);
+    }
+    let (target, observation) = desktop_observe(&path, seen);
+    let owner = observation
+        .owner
+        .filter(|owner| &target == seen && still_owns(&path, owner))
+        .ok_or("The live model file could not be verified. No file was removed.")?;
+    for binding in std::iter::once(&selected.api).chain(selected.web.as_ref()) {
+        if binding != &target.api
+            && Some(binding) != target.web.as_ref()
+            && !binding
+                .binds()
+                .is_some_and(|addresses| addresses.into_iter().all(sys::desktop_bind_available))
+        {
+            return Err("Another server could be using a model pack. No file was removed.".into());
+        }
+    }
+    effect(Some(Path::new(&owner.launch.pack)))
 }
 
-pub(crate) fn desktop_start(cfg: &Value, seen: &DesktopTarget) -> Result<(), String> {
+pub(crate) fn desktop_start(cfg: &Value, seen: &DesktopTarget) -> Result<DesktopRun, String> {
     let path = config::state_path();
     let _lock = desktop_lock(&path)?;
-    launch_desktop(cfg, seen, &path)
+    launch_recipe(DesktopRecipe::from_config(cfg)?, seen, &path)
+}
+
+pub(crate) fn desktop_restart(cfg: &Value, owner: &DesktopOwner) -> Result<DesktopRun, String> {
+    let path = config::state_path();
+    let _lock = desktop_lock(&path)?;
+    let recipe = DesktopRecipe::from_config(cfg)?;
+    if DesktopTarget::from_router(&recipe.router["server"]) != owner.launch.target
+        || recipe.pack()? != owner.launch.pack
+        || recipe.binary != owner.launch.identity.executable
+    {
+        return Err(
+            "Saved launch changes are pending. Stop and start separately to use them.".into(),
+        );
+    }
+    stop_desktop(&path, owner)?;
+    launch_recipe(recipe, &owner.launch.target, &path)
+}
+
+impl DesktopRecipe {
+    fn from_config(cfg: &Value) -> Result<Self, String> {
+        let mut router = generate_serve_config(cfg)?;
+        let target = DesktopTarget::from_config(cfg);
+        if DesktopTarget::from_router(&router["server"]) != target {
+            return Err("Invalid Basalt listen address or port.".into());
+        }
+        let pack = resolve_desktop_pack(&config::model_path(cfg)?)?;
+        router["models"][0]["model"] = json!(pack);
+        let (dir, binary) = resolve_desktop_engine(&config::active_engine_dir(cfg)?)?;
+        Ok(Self {
+            dir,
+            binary,
+            router,
+            options: json!({"env": cfg["env"], "extra_args": cfg["extra_args"]}),
+            timeout_secs: config::i(cfg, "startup_timeout", 300).max(1) as u64,
+        })
+    }
 }
 
 pub(crate) fn desktop_pack_path(path: &Path) -> Option<String> {
@@ -1024,61 +1093,138 @@ pub(crate) fn desktop_pack_path(path: &Path) -> Option<String> {
     Some(path.to_owned())
 }
 
-fn launch_desktop(cfg: &Value, seen: &DesktopTarget, state_path: &Path) -> Result<(), String> {
-    let dir = config::active_engine_dir(cfg)?
+fn resolve_desktop_engine(path: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let dir = path
         .canonicalize()
         .map_err(|e| format!("Cannot locate Basalt: {e}"))?;
     let binary = sys::engine_binary(&dir)
         .canonicalize()
         .map_err(|e| format!("Cannot locate the Basalt executable: {e}"))?;
-    let model = config::model_path(cfg)?;
+    if !binary.is_file() {
+        return Err("The Basalt executable is not a file.".into());
+    }
+    Ok((dir, binary))
+}
+
+fn resolve_desktop_pack(model: &Path) -> Result<String, String> {
     if !model.is_file() {
         return Err(format!("Model pack not found: {}", model.display()));
     }
     let model = model
         .canonicalize()
         .map_err(|e| format!("Cannot locate the model pack: {e}"))?;
-    let mut router = generate_serve_config(cfg)?;
-    // Keep the launch path stable even though the engine's working directory is different.
-    let pack = desktop_pack_path(&model).ok_or("The pack path is not valid text")?;
-    router["models"][0]["model"] = json!(&pack);
-    let target = DesktopTarget::from_config(cfg);
-    if DesktopTarget::from_router(&router["server"]) != target {
-        return Err("Invalid Basalt listen address or port.".into());
+    desktop_pack_path(&model).ok_or_else(|| "The pack path is not valid text.".into())
+}
+
+/// The live recipe is never serialized as a second config. Spawn overrides stay
+/// in memory. A reopened default launch can replay its unchanged router file.
+#[derive(Clone)]
+struct DesktopRecipe {
+    dir: PathBuf,
+    binary: PathBuf,
+    router: Value,
+    options: Value,
+    timeout_secs: u64,
+}
+
+impl DesktopRecipe {
+    fn pack(&self) -> Result<&str, String> {
+        self.router["models"][0]["model"]
+            .as_str()
+            .ok_or_else(|| "No exact launch pack.".into())
     }
+
+    fn validate_paths(&self) -> Result<(), String> {
+        let (_, binary) = resolve_desktop_engine(&self.dir)?;
+        let pack = self.pack()?;
+        if binary != self.binary || resolve_desktop_pack(Path::new(pack))? != pack {
+            return Err("The executable or pack path changed.".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct DesktopRun {
+    recipe: DesktopRecipe,
+    launch: DesktopLaunch,
+}
+
+impl DesktopRun {
+    pub fn matches(&self, snapshot: &DesktopSnapshot) -> bool {
+        snapshot
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.launch == self.launch)
+    }
+
+    pub fn timeout(&self) -> Duration {
+        Duration::from_secs(self.launch.timeout_secs)
+    }
+}
+
+fn launch_recipe(
+    recipe: DesktopRecipe,
+    seen: &DesktopTarget,
+    state_path: &Path,
+) -> Result<DesktopRun, String> {
+    recipe.validate_paths()?;
+    let pack = recipe.pack()?.to_owned();
+    let target = DesktopTarget::from_router(&recipe.router["server"]);
     ensure_idle(state_path, seen, &target)?;
     let router_path = std::path::absolute(config::serve_config_path())
         .map_err(|e| format!("Cannot resolve the Basalt launch path: {e}"))?;
-    std::fs::write(&router_path, serde_json::to_string_pretty(&router).unwrap())
-        .map_err(|e| format!("Cannot write {}: {e}", router_path.display()))?;
+    std::fs::write(
+        &router_path,
+        serde_json::to_string_pretty(&recipe.router).unwrap(),
+    )
+    .map_err(|e| format!("Cannot write {}: {e}", router_path.display()))?;
+    let default_spawn_router_mtime = (recipe.options["env"].as_object().is_none_or(Map::is_empty)
+        && recipe.options["extra_args"]
+            .as_array()
+            .is_none_or(Vec::is_empty))
+    .then(|| std::fs::metadata(&router_path).ok()?.modified().ok())
+    .flatten();
     // Repeat the guard after writing the router, immediately before spawning.
     ensure_idle(state_path, seen, &target)?;
     let log = config::log_path();
-    let mut child = spawn_serve(cfg, &binary, &dir, &router_path, &log)?;
+    let mut child = spawn_serve(
+        &recipe.options,
+        &recipe.binary,
+        &recipe.dir,
+        &router_path,
+        &log,
+    )?;
     let record = (|| {
         let identity = sys::ProcessIdentity::read(child.id())
-            .filter(|p| p.executable == binary)
+            .filter(|p| p.executable == recipe.binary)
             .ok_or("The launched Basalt executable could not be verified. See Logs.")?;
+        let launch = DesktopLaunch {
+            identity,
+            target: target.clone(),
+            pack,
+            started_secs: unix_seconds(),
+            timeout_secs: recipe.timeout_secs,
+            default_spawn_router_mtime,
+        };
         save_state(&State {
             pid: Some(child.id()),
             started: Some(now_iso()),
-            engine_dir: Some(dir.to_string_lossy().into_owned()),
+            engine_dir: Some(recipe.dir.to_string_lossy().into_owned()),
             serve_config: Some(router_path.to_string_lossy().into_owned()),
             host: Some(target.api.host.clone()),
             port: Some(target.api.port),
             log: Some(log.to_string_lossy().into_owned()),
-            launch: Some(DesktopLaunch {
-                identity,
-                target,
-                pack,
-                started_secs: unix_seconds(),
-                timeout_secs: config::i(cfg, "startup_timeout", 300).max(1) as u64,
-            }),
-        })
+            launch: Some(launch.clone()),
+        })?;
+        Ok(DesktopRun { recipe, launch })
     })();
     if record.is_err() {
         // This is our freshly spawned, unreaped Child, not a recorded PID.
         let _ = child.kill();
+        // Never let a second action proceed while this unrecorded child is unresolved.
+        let _ = child.wait();
+        return record;
     }
     std::thread::spawn(move || {
         let _ = child.wait();
@@ -1099,6 +1245,86 @@ fn still_owns(path: &Path, owner: &DesktopOwner) -> bool {
     })
 }
 
+fn reported_basalt_version(text: &str) -> Option<String> {
+    let version = text.trim();
+    let version = version
+        .strip_prefix("Basalt ")
+        .or_else(|| version.strip_prefix("basalt "))
+        .unwrap_or(version);
+    let numeric = version.strip_prefix('v').unwrap_or(version);
+    if numeric.len() > 64
+        || !numeric
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+    {
+        return None;
+    }
+    let core = numeric.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    parts.next()?.parse::<u64>().ok()?;
+    parts.next()?.parse::<u64>().ok()?;
+    parts.next()?.parse::<u64>().ok()?;
+    parts.next().is_none().then(|| format!("v{numeric}"))
+}
+
+/// Only probe the executable of the same verified owner, never the saved path.
+#[cfg(target_os = "linux")]
+pub(crate) fn desktop_running_version(owner: &DesktopOwner) -> Option<String> {
+    use std::os::fd::AsRawFd;
+    use std::process::Stdio;
+    let path = config::state_path();
+    if !still_owns(&path, owner) {
+        return None;
+    }
+    let pinned = File::open(format!("/proc/{}/exe", owner.launch.identity.pid)).ok()?;
+    let executable = format!("/proc/self/fd/{}", pinned.as_raw_fd());
+    if !owner.launch.identity.is_current() {
+        return None;
+    }
+    let mut cmd = Command::new(executable);
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped());
+    sys::hide_window(&mut cmd);
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        let version = stdout
+            .take(256)
+            .read_to_string(&mut text)
+            .ok()
+            .and_then(|_| reported_basalt_version(&text));
+        let _ = tx.send(version);
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) => return None,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let version = rx
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()??;
+    still_owns(&path, owner).then_some(version)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn desktop_running_version(_: &DesktopOwner) -> Option<String> {
+    // A path on disk need not be the image the process actually loaded.
+    // Without a pinned process image, only the server's own health may supply a version.
+    None
+}
+
 fn stop_desktop(path: &Path, owner: &DesktopOwner) -> Result<(), String> {
     if !owner.launch.identity.terminate(|| still_owns(path, owner)) {
         return Err("Ownership changed or Basalt did not exit. No replacement was started.".into());
@@ -1109,30 +1335,134 @@ fn stop_desktop(path: &Path, owner: &DesktopOwner) -> Result<(), String> {
     std::fs::remove_file(path).map_err(|e| format!("Could not clear the stopped launch: {e}"))
 }
 
-pub(crate) fn desktop_stop(owner: &DesktopOwner, restart: Option<&Value>) -> Result<(), String> {
+pub(crate) fn desktop_stop(owner: &DesktopOwner) -> Result<(), String> {
     let path = config::state_path();
     let _lock = desktop_lock(&path)?;
-    if let Some(cfg) = restart {
-        let model = config::model_path(cfg)?
-            .canonicalize()
-            .map_err(|e| format!("Cannot locate the selected pack: {e}"))?;
-        let binary = sys::engine_binary(&config::active_engine_dir(cfg)?)
-            .canonicalize()
-            .map_err(|e| format!("Cannot locate Basalt: {e}"))?;
-        if DesktopTarget::from_config(cfg) != owner.launch.target
-            || desktop_pack_path(&model).as_deref() != Some(&owner.launch.pack)
-            || binary != owner.launch.identity.executable
-        {
+    stop_desktop(&path, owner)
+}
+
+#[derive(Clone)]
+pub(crate) enum DesktopSelection {
+    Pack(PathBuf),
+    Engine(PathBuf),
+}
+
+#[derive(Clone)]
+pub(crate) struct DesktopRestore {
+    recipe: DesktopRecipe,
+    pub selection: DesktopSelection,
+    pub model: String,
+}
+
+fn live_recipe(
+    path: &Path,
+    owner: &DesktopOwner,
+    remembered: Option<DesktopRun>,
+) -> Result<DesktopRecipe, String> {
+    let state = read_desktop_state(path)?;
+    if state.desktop_launch(path, &owner.launch.target) != Some(&owner.launch) {
+        return Err("Launch ownership changed; no process was stopped.".into());
+    }
+    let router_path = path.with_file_name("serve.json");
+    let file = File::open(&router_path).map_err(|e| format!("Cannot read the live router: {e}"))?;
+    let mtime = file.metadata().ok().and_then(|m| m.modified().ok());
+    let router: Value =
+        serde_json::from_reader(file).map_err(|e| format!("Cannot read the live router: {e}"))?;
+    if let Some(run) =
+        remembered.filter(|run| run.launch == owner.launch && run.recipe.router == router)
+    {
+        return Ok(run.recipe);
+    }
+    if mtime.is_none() || mtime != owner.launch.default_spawn_router_mtime {
+        return Err(
+            "The live launch options are unknown. Only a next-start selection is safe.".into(),
+        );
+    }
+    Ok(DesktopRecipe {
+        dir: PathBuf::from(state.engine_dir.ok_or("No verified engine directory.")?),
+        binary: owner.launch.identity.executable.clone(),
+        router,
+        options: Value::Null,
+        timeout_secs: owner.launch.timeout_secs,
+    })
+}
+
+pub(crate) fn desktop_switch(
+    owner: &DesktopOwner,
+    remembered: Option<DesktopRun>,
+    change: &DesktopSelection,
+    confirmed_model: Option<&str>,
+    save_selection: impl FnOnce() -> Result<(), String>,
+) -> (Option<DesktopRestore>, Result<DesktopRun, String>) {
+    desktop_switch_at(
+        &config::state_path(),
+        owner,
+        remembered,
+        change,
+        confirmed_model,
+        save_selection,
+    )
+}
+
+fn desktop_switch_at(
+    path: &Path,
+    owner: &DesktopOwner,
+    remembered: Option<DesktopRun>,
+    change: &DesktopSelection,
+    confirmed_model: Option<&str>,
+    save_selection: impl FnOnce() -> Result<(), String>,
+) -> (Option<DesktopRestore>, Result<DesktopRun, String>) {
+    let mut restore = None;
+    let result = (|| {
+        let _lock = desktop_lock(path)?;
+        let previous = live_recipe(path, owner, remembered)?;
+        let mut next = previous.clone();
+        let undo = match change {
+            DesktopSelection::Pack(pack) => {
+                next.router["models"][0]["model"] = json!(resolve_desktop_pack(pack)?);
+                DesktopSelection::Pack(PathBuf::from(previous.pack()?))
+            }
+            DesktopSelection::Engine(dir) => {
+                (next.dir, next.binary) = resolve_desktop_engine(dir)?;
+                DesktopSelection::Engine(previous.dir.clone())
+            }
+        };
+        next.validate_paths()?;
+        let health = health_at(&desktop_agent(), owner.peer)
+            .filter(|h| h.loaded && h.error.is_none())
+            .ok_or("Basalt is no longer ready. No process was stopped.")?;
+        if health.model.as_deref() != confirmed_model {
             return Err(
-                "Saved launch changes are pending. Stop and start separately to use them.".into(),
+                "The live model changed since confirmation. No process was stopped.".into(),
             );
         }
-    }
-    stop_desktop(&path, owner)?;
-    if let Some(cfg) = restart {
-        launch_desktop(cfg, &owner.launch.target, &path)?;
-    }
-    Ok(())
+        stop_desktop(path, owner)?;
+        restore = health.model.map(|model| DesktopRestore {
+            recipe: previous,
+            selection: undo,
+            model,
+        });
+        save_selection()?;
+        launch_recipe(next, &owner.launch.target, path)
+    })();
+    (restore, result)
+}
+
+pub(crate) fn desktop_restore(
+    restore: &DesktopRestore,
+    seen: &DesktopTarget,
+    save_selection: impl FnOnce() -> Result<(), String>,
+) -> Result<DesktopRun, String> {
+    let path = config::state_path();
+    let _lock = desktop_lock(&path)?;
+    restore.recipe.validate_paths()?;
+    ensure_idle(
+        &path,
+        seen,
+        &DesktopTarget::from_router(&restore.recipe.router["server"]),
+    )?;
+    save_selection()?;
+    launch_recipe(restore.recipe.clone(), seen, &path)
 }
 
 #[cfg(test)]
@@ -1327,6 +1657,7 @@ mod tests {
             pack: pack.clone(),
             started_secs: unix_seconds(),
             timeout_secs: 60,
+            default_spawn_router_mtime: None,
         };
         let owner = DesktopOwner {
             launch: launch.clone(),
@@ -1372,6 +1703,101 @@ mod tests {
             desktop_observe(&path, &target).1.phase,
             DesktopPhase::Starting
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn desktop_switch_does_not_save_or_launch_after_stop_refusal() {
+        use std::io::Write;
+        let root = std::env::temp_dir().join("desktop-switch-guard");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.join("bin")).unwrap();
+        let identity = sys::ProcessIdentity::read(std::process::id()).unwrap();
+        std::os::unix::fs::symlink(&identity.executable, sys::engine_binary(&root)).unwrap();
+        let a = root.join("alpha.basalt");
+        let b = root.join("beta.basalt");
+        std::fs::write(&a, b"A").unwrap();
+        std::fs::write(&b, b"B").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = listener.local_addr().unwrap();
+        let cfg =
+            json!({"host":"127.0.0.1", "port":peer.port(), "engine_dir":root, "model_pack":a});
+        let router = root.join("serve.json");
+        std::fs::write(&router, generate_serve_config(&cfg).unwrap().to_string()).unwrap();
+        let path = root.join("server.json");
+        let launch = DesktopLaunch {
+            identity,
+            target: DesktopTarget::from_config(&cfg),
+            pack: desktop_pack_path(&a).unwrap(),
+            started_secs: unix_seconds(),
+            timeout_secs: 5,
+            default_spawn_router_mtime: Some(
+                std::fs::metadata(&router).unwrap().modified().unwrap(),
+            ),
+        };
+        let state = json!(State {
+            pid: Some(launch.identity.pid),
+            port: Some(peer.port()),
+            host: Some("127.0.0.1".into()),
+            engine_dir: Some(root.to_string_lossy().into_owned()),
+            serve_config: Some(router.to_string_lossy().into_owned()),
+            launch: Some(launch.clone()),
+            ..Default::default()
+        });
+        let owner = DesktopOwner { launch, peer };
+        for (model, diagnostic) in [
+            ("alpha", "Ownership changed"),
+            ("different", "live model changed"),
+        ] {
+            std::fs::write(&path, state.to_string()).unwrap();
+            assert!(still_owns(&path, &owner));
+            let lost = path.clone();
+            let reply = listener.try_clone().unwrap();
+            let worker = std::thread::spawn(move || {
+                reply.set_nonblocking(true).unwrap();
+                let until = Instant::now() + Duration::from_secs(3);
+                let mut stream = loop {
+                    if let Ok((stream, _)) = reply.accept() {
+                        break stream;
+                    }
+                    assert!(
+                        Instant::now() < until,
+                        "the switch did not recheck live health"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(1)))
+                    .unwrap();
+                let mut body = [0; 2048];
+                assert!(stream.read(&mut body).unwrap() > 0);
+                // Invalidate the ownership record BEFORE sending health. No signal is safe.
+                std::fs::write(lost, "{}").unwrap();
+                let body = format!(r#"{{"loaded":true,"model":"{model}"}}"#);
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            });
+            let (restore, result) = desktop_switch_at(
+                &path,
+                &owner,
+                None,
+                &DesktopSelection::Pack(b.clone()),
+                Some("alpha"),
+                || panic!("a refused stop must not commit a selection or launch a child"),
+            );
+            worker.join().unwrap();
+            assert!(restore.is_none());
+            assert!(
+                matches!(result, Err(e) if e.contains(diagnostic)),
+                "refusal must explain {diagnostic}"
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

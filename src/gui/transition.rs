@@ -1,0 +1,305 @@
+//! Consent and health-confirmed model/engine transitions. Nothing retries implicitly.
+use super::{
+    dialog, egui, library::action_button, saved, server, shell, App, Instant, Msg, Phase,
+    ProcessAction, Tab,
+};
+use server::{DesktopOwner, DesktopRestore, DesktopRun, DesktopSelection};
+
+pub(super) struct SelectionPrompt {
+    selection: DesktopSelection,
+    label: String,
+    live_model: String,
+    confirmed_model: Option<String>,
+    owner: Option<DesktopOwner>,
+}
+
+pub(super) struct Attempt {
+    description: String,
+    expected_model: Option<String>,
+    restore: Option<DesktopRestore>,
+    result: Result<DesktopRun, String>,
+}
+
+pub(super) enum Transition {
+    Working(String),
+    Waiting {
+        description: String,
+        expected_model: Option<String>,
+        restore: Option<DesktopRestore>,
+        began: Instant,
+    },
+    Failed(String, Option<DesktopRestore>),
+    Ready(String),
+}
+
+impl App {
+    pub(super) fn choose_selection(
+        &mut self,
+        selection: DesktopSelection,
+        label: String,
+        opener: egui::Id,
+    ) {
+        if self.busy.is_some() || self.has_prompt() {
+            return;
+        }
+        let view = self.live.view(Instant::now());
+        if view.snapshot.is_some_and(|s| s.can_start) {
+            self.defer(selection);
+            return;
+        }
+        let owner = view
+            .snapshot
+            .filter(|s| s.phase == Phase::Ready)
+            .and_then(|s| s.owner.clone());
+        self.selection_prompt = Some(dialog::Prompt {
+            opener,
+            value: SelectionPrompt {
+                selection,
+                label,
+                live_model: view.model().to_owned(),
+                confirmed_model: view.snapshot.and_then(|s| s.health.as_ref()?.model.clone()),
+                owner,
+            },
+        });
+    }
+
+    pub(super) fn defer(&mut self, selection: DesktopSelection) {
+        let path = self.cfg_path.clone();
+        self.start_job("Saving selection", move |tx| {
+            saved::select(&tx, &path, &selection)?;
+            Ok("Selected for next start".into())
+        });
+    }
+
+    pub(super) fn draw_selection_prompt(&mut self, ctx: &egui::Context) {
+        let Some(prompt) = &self.selection_prompt else {
+            return;
+        };
+        let selection = &prompt.value;
+        let view = self.live.view(Instant::now());
+        let can_restart = selection.owner.as_ref().is_some_and(|owner| {
+            view.phase == Phase::Ready
+                && view.model() == selection.live_model
+                && view.snapshot.and_then(|s| s.owner.as_ref()) == Some(owner)
+                && owner.replay_known(self.active_run.as_ref())
+        });
+        let choice = dialog::confirm(
+            ctx,
+            "Use this selection?",
+            |ui| {
+                ui.label(egui::RichText::new(&selection.label).strong());
+                if can_restart {
+                    ui.label(format!(
+                        "Switch and restart interrupts {}. Other pending settings stay pending.",
+                        selection.live_model
+                    ));
+                } else if view.phase == Phase::Ready
+                    && view.snapshot.is_some_and(|s| s.owner.is_none())
+                {
+                    ui.label(format!(
+                        "{} is managed outside LLMEM. Only a next-start selection is available.",
+                        selection.live_model
+                    ));
+                } else {
+                    ui.label("The live launch cannot be safely replayed right now. Use this selection on the next start instead.");
+                }
+            },
+            &[
+                ("Cancel", true, false),
+                ("Use on next start", true, false),
+                ("Switch and restart", can_restart, false),
+            ],
+        );
+        if let Some(choice) = choice {
+            let prompt = self.selection_prompt.take().unwrap();
+            prompt.close(ctx);
+            match choice {
+                1 => self.defer(prompt.value.selection),
+                2 if can_restart => self.switch_selection(prompt.value),
+                _ => {}
+            }
+        }
+    }
+
+    fn switch_selection(&mut self, choice: SelectionPrompt) {
+        let Some(owner) = choice.owner else { return };
+        let path = self.cfg_path.clone();
+        let remembered = self.active_run.clone();
+        let tx = self.tx.clone();
+        let description = format!("Switch to {}", choice.label);
+        self.begin_transition(description.clone());
+        std::thread::spawn(move || {
+            let (restore, result) = match saved::load(&path) {
+                Ok(_) => server::desktop_switch(
+                    &owner,
+                    remembered,
+                    &choice.selection,
+                    choice.confirmed_model.as_deref(),
+                    || saved::select(&tx, &path, &choice.selection),
+                ),
+                Err(error) => (None, Err(error)),
+            };
+            let _ = tx.send(Msg::Attempt(Box::new(Attempt {
+                description,
+                expected_model: None,
+                restore,
+                result,
+            })));
+        });
+    }
+
+    fn restore_previous(&mut self) {
+        if self.busy.is_some() || self.has_prompt() {
+            return;
+        }
+        let Some(Transition::Failed(_, Some(restore))) = &self.transition else {
+            return;
+        };
+        let view = self.live.view(Instant::now());
+        if !view.snapshot.is_some_and(|s| s.can_start) {
+            return;
+        }
+        let seen = view.target.clone();
+        let restore = restore.clone();
+        let path = self.cfg_path.clone();
+        let tx = self.tx.clone();
+        let description = format!("Restore {}", restore.model);
+        self.begin_transition(description.clone());
+        std::thread::spawn(move || {
+            let result = server::desktop_restore(&restore, &seen, || {
+                saved::select(&tx, &path, &restore.selection)
+            });
+            let _ = tx.send(Msg::Attempt(Box::new(Attempt {
+                description,
+                expected_model: Some(restore.model.clone()),
+                restore: Some(restore),
+                result,
+            })));
+        });
+    }
+
+    fn begin_transition(&mut self, label: String) {
+        self.process_job = Some(ProcessAction::Restart);
+        self.busy = Some(label.clone());
+        self.transition = Some(Transition::Working(label));
+        self.last_done_ok = None;
+        self.job_log.clear();
+        self.process_failed = false;
+        self.live.invalidate();
+        self.copied = None;
+    }
+
+    pub(super) fn receive_attempt(&mut self, attempt: Attempt) {
+        let Attempt {
+            description,
+            expected_model,
+            restore,
+            result,
+        } = attempt;
+        self.process_job = None;
+        self.live.invalidate();
+        self.next_poll = Instant::now();
+        match result {
+            Ok(run) => {
+                self.active_run = Some(run);
+                self.transition = Some(Transition::Waiting {
+                    description,
+                    expected_model,
+                    restore,
+                    began: self.next_poll,
+                });
+            }
+            Err(error) => self.fail_transition(format!("{description} failed: {error}"), restore),
+        }
+    }
+
+    fn fail_transition(&mut self, error: String, restore: Option<DesktopRestore>) {
+        self.busy = None;
+        self.process_failed = true;
+        self.transition = Some(Transition::Failed(error, restore));
+    }
+
+    pub(super) fn settle_transition(&mut self, now: Instant) {
+        let Some(Transition::Waiting {
+            description,
+            expected_model,
+            restore,
+            began,
+        }) = &self.transition
+        else {
+            return;
+        };
+        let Some(run) = &self.active_run else { return };
+        let view = self.live.view(now);
+        let reason = if let Some(snapshot) = view.snapshot.filter(|s| run.matches(s)) {
+            match snapshot.phase {
+                Phase::Ready => {
+                    let name = snapshot.health.as_ref().and_then(|h| h.model.as_deref());
+                    if expected_model
+                        .as_deref()
+                        .is_none_or(|model| name == Some(model))
+                    {
+                        self.busy = None;
+                        self.transition = Some(Transition::Ready(match expected_model {
+                            Some(model) => format!("Restored {model} · Verified with live health"),
+                            None => format!("{description} complete · Verified with live health"),
+                        }));
+                        return;
+                    }
+                    Some("Fresh health did not match the previous model. Check the live server before retrying.".into())
+                }
+                Phase::Failed => Some(
+                    snapshot
+                        .reason
+                        .clone()
+                        .unwrap_or_else(|| "Basalt reported a failure.".into()),
+                ),
+                _ => None,
+            }
+        } else if view.snapshot.is_some_and(|s| s.can_start) {
+            Some("The new Basalt process exited before it was ready.".into())
+        } else {
+            None
+        };
+        let reason = reason.or_else(|| {
+            (now.saturating_duration_since(*began) >= run.timeout()).then(|| {
+                "No matching ready health before timeout. LLMEM did not start another process."
+                    .to_owned()
+            })
+        });
+        if let Some(reason) = reason {
+            self.fail_transition(format!("{description} failed: {reason}"), restore.clone());
+        }
+    }
+
+    pub(super) fn draw_transition(&mut self, ui: &mut egui::Ui) {
+        let Some(transition) = &self.transition else {
+            return;
+        };
+        let p = shell::Palette::of(ui);
+        let mut restore_now = false;
+        ui.horizontal_wrapped(|ui| match transition {
+            Transition::Working(s) | Transition::Waiting { description: s, .. } => {
+                ui.spinner();
+                ui.label(format!("{s} · Waiting for live health"));
+            }
+            Transition::Ready(s) => { ui.label(egui::RichText::new(s).color(p.ready)); }
+            Transition::Failed(error, restore) => {
+                ui.label(egui::RichText::new(error).color(p.danger));
+                let logs = ui.link("View logs");
+                p.focus_ring(ui, &logs);
+                if logs.clicked() { self.tab = Tab::Logs; }
+                if let Some(restore) = restore {
+                    let enabled = self.busy.is_none() && self.live.view(Instant::now()).snapshot.is_some_and(|s| s.can_start);
+                    let label = format!("Restore {}", restore.model);
+                    restore_now = action_button(ui, &label, &label, enabled, p.action, 0.0)
+                        .on_disabled_hover_text("Wait for Basalt to exit or stop the verified process before restoring.")
+                        .clicked();
+                }
+            }
+        });
+        if restore_now {
+            self.restore_previous();
+        }
+    }
+}
