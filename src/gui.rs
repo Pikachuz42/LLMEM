@@ -1,4 +1,4 @@
-//! Native desktop app (egui/eframe): Basalt Manager. Also launched via `bman ui`.
+//! LLMEM native desktop app (egui/eframe). Also launched via `bman ui`.
 
 use crate::config;
 use crate::models;
@@ -14,7 +14,15 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+mod dashboard;
+mod live;
+mod shell;
+
+use live::{Live, Observation};
+use server::{DesktopPhase as Phase, DesktopTarget};
+use shell::Appearance;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Tab {
     Dashboard,
     Engine,
@@ -34,7 +42,9 @@ enum Msg {
     Log(String),
     Progress(u64, u64),
     Done { ok: bool, result: String },
-    Status(Value),
+    Status(Box<Observation>),
+    Gpu(Instant, Option<sys::Gpu>),
+    Saved(Value),
     LogTail(Vec<String>),
     Versions(Vec<VersionRow>),
     Installed(Vec<models::InstalledPack>),
@@ -42,10 +52,15 @@ enum Msg {
     Remote(Result<Vec<models::RepoEntry>, String>),
 }
 
-enum Action {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProcessAction {
     Start,
     Stop,
     Restart,
+}
+
+enum Action {
+    Process(ProcessAction),
     OpenUrl(String),
     Upgrade(Option<String>),
     CheckLatest,
@@ -54,7 +69,7 @@ enum Action {
     Download { repo: String, file: String },
     UsePack(String),
     RemovePack(String),
-    SaveSettings { restart: bool },
+    SaveSettings,
     CreateConfig,
 }
 
@@ -63,11 +78,21 @@ pub struct App {
     shared: Arc<Mutex<Value>>,
     cfg: Value,
     cfg_exists: bool,
+    cfg_error: Option<String>,
     tab: Tab,
+    appearance: Appearance,
+    initial_appearance: Appearance,
+    nav_focus: shell::NavFocus,
 
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
-    status: Option<Value>,
+    live: Live,
+    polling: bool,
+    next_poll: Instant,
+    gpu: Option<(Instant, sys::Gpu)>,
+    process_job: Option<ProcessAction>,
+    process_failed: bool,
+    copied: Option<(String, Instant)>,
     log_tail: Vec<String>,
     versions: Vec<VersionRow>,
     installed: Vec<models::InstalledPack>,
@@ -103,27 +128,31 @@ pub struct App {
     i_engines_dir: String,
     i_models_dir: String,
     i_port: String,
-
-    last_status: Instant,
 }
 
 impl App {
     fn new(config_override: Option<PathBuf>) -> Self {
-        let cfg_path = config_override.clone().unwrap_or_else(config::config_path);
+        let cfg_path = config_override.unwrap_or_else(config::config_path);
         let cfg_exists = cfg_path.exists();
-        let cfg = config::load_config(Some(&cfg_path), false)
-            .unwrap_or_else(|_| config::default_config());
+        let (cfg, cfg_error) = match config::load_config(Some(&cfg_path), false) {
+            Ok(cfg) => (cfg, None),
+            Err(e) => (config::default_config(), Some(e)),
+        };
         let shared = Arc::new(Mutex::new(cfg.clone()));
         let (tx, rx) = channel();
 
-        // Background poller: status snapshot, log tail, installed packs, versions.
+        // Disk and GPU telemetry must not delay the health observation or the UI.
         {
             let tx = tx.clone();
             let shared = shared.clone();
             std::thread::spawn(move || loop {
                 let cfg = shared.lock().map(|g| g.clone()).unwrap_or_default();
-                let _ = tx.send(Msg::Status(server::status(&cfg)));
-                let _ = tx.send(Msg::LogTail(server::tail_file(&config::log_path(), 400)));
+                if tx
+                    .send(Msg::LogTail(server::tail_file(&config::log_path(), 400)))
+                    .is_err()
+                {
+                    break;
+                }
                 let _ = tx.send(Msg::Installed(models::installed_packs(&cfg)));
                 let root = config::s(&cfg, "engines_dir");
                 let active = config::active_engine_dir(&cfg).ok().map(|p| show_path(&p));
@@ -142,16 +171,37 @@ impl App {
                 std::thread::sleep(Duration::from_secs(2));
             });
         }
+        {
+            let tx = tx.clone();
+            std::thread::spawn(move || loop {
+                if tx.send(Msg::Gpu(Instant::now(), sys::gpu_info())).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(3));
+            });
+        }
 
+        let live = Live::new(&cfg);
+        let appearance = Appearance::load();
         let mut app = App {
             cfg_path,
             shared,
             cfg,
             cfg_exists,
+            cfg_error,
             tab: Tab::Dashboard,
+            appearance,
+            initial_appearance: appearance,
+            nav_focus: shell::NavFocus::default(),
             tx,
             rx,
-            status: None,
+            live,
+            polling: false,
+            next_poll: Instant::now(),
+            gpu: None,
+            process_job: None,
+            process_failed: false,
+            copied: None,
             log_tail: Vec::new(),
             versions: Vec::new(),
             installed: Vec::new(),
@@ -182,7 +232,6 @@ impl App {
             i_engines_dir: String::new(),
             i_models_dir: String::new(),
             i_port: "8080".to_string(),
-            last_status: Instant::now() - Duration::from_secs(10),
         };
         app.sync_settings();
         app
@@ -247,48 +296,77 @@ impl App {
         });
     }
 
+    fn report_error(&mut self, e: String) {
+        self.job_log.clear();
+        self.job_log.push_back(e);
+        self.last_done_ok = Some(false);
+    }
+
+    fn run_process(&mut self, action: ProcessAction) {
+        if self.busy.is_some() {
+            return;
+        }
+        let view = self.live.view(Instant::now());
+        let Some(snapshot) = view.snapshot else {
+            self.report_error("Check the server state before changing the process.".into());
+            return;
+        };
+        let target = view.target.clone();
+        let owner = snapshot.owner.clone();
+        if (action == ProcessAction::Start && !snapshot.can_start)
+            || (action != ProcessAction::Start && owner.is_none())
+        {
+            self.report_error(
+                "The target is occupied or ownership could not be verified. No process changed."
+                    .into(),
+            );
+            return;
+        }
+        let cfg = self.cfg.clone();
+        let label = match action {
+            ProcessAction::Start => "Launching Basalt",
+            ProcessAction::Stop => "Stopping Basalt",
+            ProcessAction::Restart => "Restarting Basalt",
+        };
+        self.live.invalidate();
+        self.process_job = Some(action);
+        self.process_failed = false;
+        self.copied = None;
+        self.start_job(label, move |_| {
+            if action == ProcessAction::Start {
+                server::desktop_start(&cfg, &target)?;
+            } else {
+                server::desktop_stop(
+                    &owner.ok_or("No verified owner")?,
+                    (action == ProcessAction::Restart).then_some(&cfg),
+                )?;
+            }
+            Ok(if action == ProcessAction::Stop {
+                "Basalt stopped"
+            } else {
+                "Basalt launched; waiting for health"
+            }
+            .into())
+        });
+    }
+
     fn run_action(&mut self, a: Action) {
         match a {
+            Action::Process(action) => self.run_process(action),
             Action::OpenUrl(url) => {
-                if let Err(e) = crate::cli::open_browser(&url) {
-                    self.job_log
-                        .push_back(format!("could not open browser: {e}"));
+                let view = self.live.view(Instant::now());
+                if view.snapshot.and_then(|s| s.web.as_ref()) == Some(&url) {
+                    let tx = self.tx.clone();
+                    std::thread::spawn(move || {
+                        if let Err(e) = crate::cli::open_browser(&url) {
+                            let _ = tx.send(Msg::Log(format!("Could not open the web UI: {e}")));
+                        }
+                    });
                 }
-            }
-            Action::Start => {
-                let cfg = self.cfg.clone();
-                self.start_job("Starting server", move |tx| {
-                    let _ = tx.send(Msg::Log("launching basalt serve...".into()));
-                    server::start(&cfg, true, None, true)?;
-                    Ok("Server is ready".to_string())
-                });
-            }
-            Action::Stop => {
-                let cfg = self.cfg.clone();
-                self.start_job("Stopping server", move |_tx| {
-                    let rc = server::stop(&cfg, 20.0, true)?;
-                    Ok(if rc == 0 {
-                        "Server stopped".to_string()
-                    } else {
-                        "Server was not stopped by bman (not tracked)".to_string()
-                    })
-                });
-            }
-            Action::Restart => {
-                let cfg = self.cfg.clone();
-                self.start_job("Restarting server", move |tx| {
-                    let _ = tx.send(Msg::Log("stopping...".into()));
-                    server::stop(&cfg, 20.0, true)?;
-                    std::thread::sleep(Duration::from_millis(400));
-                    let _ = tx.send(Msg::Log("starting...".into()));
-                    server::start(&cfg, true, None, true)?;
-                    Ok("Server restarted".to_string())
-                });
             }
             Action::Upgrade(version) => {
                 let cfg0 = self.cfg.clone();
                 let cfg_path = self.cfg_path.clone();
-                let shared = self.shared.clone();
                 self.start_job("Installing engine", move |tx| {
                     let lt = tx.clone();
                     let mut log = move |s: &str| {
@@ -306,24 +384,15 @@ impl App {
                         &mut prog,
                     )?;
                     let mut cfg = cfg0.clone();
-                    cfg["engine_dir"] = json!(target.to_string_lossy());
-                    config::save_config(&cfg, Some(&cfg_path))?;
-                    if let Ok(mut g) = shared.lock() {
-                        *g = cfg.clone();
-                    }
+                    cfg["engine_dir"] = json!(show_path(&target));
+                    save_desktop_config(&tx, &cfg_path, cfg)?;
                     let vs = info
                         .version
                         .map(releases::version_str)
                         .unwrap_or_else(|| info.tag.clone());
-                    if server::is_running(&cfg) {
-                        log("restarting server...");
-                        server::stop(&cfg, 20.0, true)?;
-                        std::thread::sleep(Duration::from_millis(400));
-                        server::start(&cfg, true, None, true)?;
-                        Ok(format!("Installed {} and restarted the server", vs))
-                    } else {
-                        Ok(format!("Installed {} -> {}", vs, target.display()))
-                    }
+                    Ok(format!(
+                        "Installed Basalt {vs} and selected it for next start"
+                    ))
                 });
             }
             Action::CheckLatest => {
@@ -345,24 +414,9 @@ impl App {
                 });
             }
             Action::UseEngine(path) => {
-                let cfg0 = self.cfg.clone();
-                let cfg_path = self.cfg_path.clone();
-                let shared = self.shared.clone();
-                self.start_job("Switching engine", move |tx| {
-                    let mut cfg = cfg0.clone();
-                    cfg["engine_dir"] = json!(path);
-                    config::save_config(&cfg, Some(&cfg_path))?;
-                    if let Ok(mut g) = shared.lock() {
-                        *g = cfg.clone();
-                    }
-                    if server::is_running(&cfg) {
-                        let _ = tx.send(Msg::Log("restarting server...".into()));
-                        server::stop(&cfg, 20.0, true)?;
-                        std::thread::sleep(Duration::from_millis(400));
-                        server::start(&cfg, true, None, true)?;
-                    }
-                    Ok("Engine switched".to_string())
-                });
+                let mut cfg = self.cfg.clone();
+                cfg["engine_dir"] = json!(path);
+                self.save_fields(cfg, "Engine selected for next start");
             }
             Action::FetchRemote => {
                 let author = {
@@ -398,8 +452,6 @@ impl App {
             }
             Action::Download { repo, file } => {
                 let cfg = self.cfg.clone();
-                let cfg_path = self.cfg_path.clone();
-                let shared = self.shared.clone();
                 self.tab = Tab::Models;
                 self.start_job("Downloading model pack", move |tx| {
                     let lt = tx.clone();
@@ -412,18 +464,13 @@ impl App {
                     };
                     let dest =
                         models::install_pack(&cfg, &repo, Some(&file), true, &mut log, &mut prog)?;
-                    let _ = config::save_config(&cfg, Some(&cfg_path));
-                    if let Ok(mut g) = shared.lock() {
-                        *g = cfg.clone();
-                    }
                     Ok(format!("Downloaded {}", dest.display()))
                 });
             }
             Action::UsePack(path) => {
                 let cfg0 = self.cfg.clone();
                 let cfg_path = self.cfg_path.clone();
-                let shared = self.shared.clone();
-                self.start_job("Activating model", move |tx| {
+                self.start_job("Saving model selection", move |tx| {
                     let mut cfg = cfg0.clone();
                     let models_dir = config::s(&cfg, "models_dir");
                     let real =
@@ -438,27 +485,28 @@ impl App {
                         real.to_string_lossy().to_string()
                     };
                     cfg["model_pack"] = json!(pack_val);
-                    config::save_config(&cfg, Some(&cfg_path))?;
-                    if let Ok(mut g) = shared.lock() {
-                        *g = cfg.clone();
-                    }
-                    if server::is_running(&cfg) {
-                        let _ = tx.send(Msg::Log("restarting server with the new model...".into()));
-                        server::stop(&cfg, 20.0, true)?;
-                        std::thread::sleep(Duration::from_millis(400));
-                        server::start(&cfg, true, None, true)?;
-                    }
-                    Ok(format!("Active model: {pack_val}"))
+                    save_desktop_config(&tx, &cfg_path, cfg)?;
+                    Ok(format!("Selected for next start: {pack_val}"))
                 });
             }
             Action::RemovePack(path) => {
+                let view = self.live.view(Instant::now());
+                if !view.snapshot.is_some_and(|s| s.can_start) {
+                    self.report_error(
+                        "Stop the server and verify it is idle before removing packs.".into(),
+                    );
+                    return;
+                }
+                let target = view.target.clone();
                 let cfg = self.cfg.clone();
                 self.start_job("Removing model pack", move |tx| {
                     let lt = tx.clone();
                     let mut log = move |s: &str| {
                         let _ = lt.send(Msg::Log(s.to_string()));
                     };
-                    let rc = models::remove_pack(&cfg, &path, true, false, &mut log)?;
+                    let rc = server::with_desktop_idle(&target, &cfg, || {
+                        models::remove_pack(&cfg, &path, true, false, &mut log)
+                    })?;
                     Ok(if rc == 0 {
                         "Removed".to_string()
                     } else {
@@ -466,32 +514,29 @@ impl App {
                     })
                 });
             }
-            Action::SaveSettings { restart } => {
-                if let Err(e) = self.apply_settings_fields() {
-                    self.job_log.clear();
-                    self.job_log.push_back(e);
-                    self.last_done_ok = Some(false);
-                    return;
-                }
-                if restart {
-                    self.run_action(Action::Restart);
-                } else {
-                    self.job_log.clear();
-                    self.job_log.push_back("Settings saved".to_string());
-                    self.last_done_ok = Some(true);
-                }
-            }
-            Action::CreateConfig => {
-                if let Err(e) = self.apply_init_fields() {
-                    self.job_log.clear();
-                    self.job_log.push_back(e);
-                    self.last_done_ok = Some(false);
-                }
-            }
+            Action::SaveSettings => match self.settings_fields() {
+                Ok(cfg) => self.save_fields(cfg, "Settings saved for next start"),
+                Err(e) => self.report_error(e),
+            },
+            Action::CreateConfig => match self.init_fields() {
+                Ok(cfg) => self.save_fields(cfg, "Configuration created"),
+                Err(e) => self.report_error(e),
+            },
         }
     }
 
-    fn apply_settings_fields(&mut self) -> Result<(), String> {
+    fn save_fields(&mut self, cfg: Value, result: &'static str) {
+        if self.cfg_error.is_some() {
+            return;
+        }
+        let path = self.cfg_path.clone();
+        self.start_job("Saving configuration", move |tx| {
+            save_desktop_config(&tx, &path, cfg)?;
+            Ok(result.into())
+        });
+    }
+
+    fn settings_fields(&self) -> Result<Value, String> {
         let mut cfg = self.cfg.clone();
         let port: u16 = crate::cli::port_number(&self.s_port)?;
         let host = self.s_host.trim();
@@ -514,7 +559,9 @@ impl App {
         } else {
             self.s_web_host.trim().to_string()
         };
-        cfg["web"] = json!({"port": web_port, "host": web_host, "open": self.s_web_open});
+        config::set_dotted(&mut cfg, "web.port", web_port);
+        config::set_dotted(&mut cfg, "web.host", json!(web_host));
+        config::set_dotted(&mut cfg, "web.open", json!(self.s_web_open));
         if !self.s_alias.trim().is_empty() {
             cfg["model_alias"] = json!(self.s_alias.trim());
         }
@@ -543,16 +590,10 @@ impl App {
         set_if("engine_dir", &self.s_engine_dir);
         set_if("models_dir", &self.s_models_dir);
         set_if("model_pack", &self.s_model_pack);
-        config::save_config(&cfg, Some(&self.cfg_path))?;
-        self.cfg = cfg.clone();
-        if let Ok(mut g) = self.shared.lock() {
-            *g = cfg;
-        }
-        self.cfg_exists = true;
-        Ok(())
+        Ok(cfg)
     }
 
-    fn apply_init_fields(&mut self) -> Result<(), String> {
+    fn init_fields(&self) -> Result<Value, String> {
         let port: u16 = crate::cli::port_number(&self.i_port)?;
         let mut cfg = config::default_config();
         cfg["port"] = json!(port);
@@ -562,17 +603,7 @@ impl App {
         if !self.i_models_dir.trim().is_empty() {
             cfg["models_dir"] = json!(self.i_models_dir.trim());
         }
-        config::save_config(&cfg, Some(&self.cfg_path))?;
-        self.cfg = cfg.clone();
-        if let Ok(mut g) = self.shared.lock() {
-            *g = cfg;
-        }
-        self.cfg_exists = true;
-        self.sync_settings();
-        self.job_log
-            .push_back(format!("Wrote {}", self.cfg_path.display()));
-        self.last_done_ok = Some(true);
-        Ok(())
+        Ok(cfg)
     }
 
     fn drain(&mut self) {
@@ -582,20 +613,29 @@ impl App {
                 Msg::Progress(d, t) => self.progress = Some((d, t)),
                 Msg::Done { ok, result } => {
                     self.busy = None;
-                    self.last_done_ok = Some(ok);
-                    if ok
-                        && (result.starts_with("Installed")
-                            || result.starts_with("Engine switched")
-                            || result.starts_with("Active model"))
-                    {
-                        self.sync_settings();
+                    let process = self.process_job.take();
+                    self.last_done_ok = if process.is_some() && ok {
+                        None
+                    } else {
+                        Some(ok)
+                    };
+                    if process.is_some() {
+                        self.process_failed = !ok;
+                        self.live.invalidate();
+                        self.next_poll = Instant::now();
                     }
                     self.push_job_log(result);
                 }
-                Msg::Status(st) => {
-                    self.status = Some(st);
-                    self.last_status = Instant::now();
+                Msg::Status(observed) => {
+                    self.polling = false;
+                    let now = Instant::now();
+                    self.live.accept(*observed, now);
+                    if self.live.retarget_if_idle(&self.cfg, now) {
+                        self.next_poll = now;
+                    }
                 }
+                Msg::Gpu(at, value) => self.gpu = value.map(|gpu| (at, gpu)),
+                Msg::Saved(cfg) => self.saved(cfg),
                 Msg::LogTail(lines) => self.log_tail = lines,
                 Msg::Versions(rows) => self.versions = rows,
                 Msg::Installed(packs) => self.installed = packs,
@@ -622,6 +662,56 @@ impl App {
         }
     }
 
+    fn saved(&mut self, cfg: Value) {
+        // A background selection updates saved values, not an unrelated settings draft.
+        if self.s_engine_dir == config::s(&self.cfg, "engine_dir") {
+            self.s_engine_dir = config::s(&cfg, "engine_dir");
+        }
+        if self.s_model_pack == config::s(&self.cfg, "model_pack") {
+            self.s_model_pack = config::s(&cfg, "model_pack");
+        }
+        self.cfg = cfg;
+        if let Ok(mut shared) = self.shared.lock() {
+            *shared = self.cfg.clone();
+        }
+        if !self.cfg_exists {
+            self.cfg_exists = true;
+            self.live = Live::new(&self.cfg);
+            self.sync_settings();
+        } else {
+            self.live.retarget_if_idle(&self.cfg, Instant::now());
+        }
+        self.next_poll = Instant::now();
+    }
+
+    fn poll_health(&mut self, ctx: &egui::Context) {
+        let sampled = Instant::now();
+        if !self.cfg_exists
+            || self.cfg_error.is_some()
+            || self.process_job.is_some()
+            || self.polling
+            || sampled < self.next_poll
+        {
+            return;
+        }
+        self.polling = true;
+        self.next_poll = sampled + Duration::from_millis(1500);
+        let watch = self.live.watch();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let (target, snapshot) =
+                server::desktop_observe(&config::state_path(), &watch.selected);
+            let _ = tx.send(Msg::Status(Box::new(Observation {
+                watch,
+                target,
+                sampled,
+                snapshot,
+            })));
+            ctx.request_repaint();
+        });
+    }
+
     fn push_job_log(&mut self, s: String) {
         if self.job_log.len() > 200 {
             self.job_log.pop_front();
@@ -631,99 +721,10 @@ impl App {
 
     // ------------------------------------------------------------ drawing
 
-    fn draw_top(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("top").show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.heading("Basalt Manager");
-                ui.label(egui::RichText::new(format!("bman {}", crate::VERSION)).weak());
-                ui.separator();
-                let ver = self
-                    .status
-                    .as_ref()
-                    .and_then(|s| s.get("engine_version"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("no engine")
-                    .to_string();
-                ui.label(egui::RichText::new(format!("engine {ver}")).strong());
-                ui.separator();
-                let (txt, col) = self.state_badge();
-                ui.label(egui::RichText::new(txt).color(col).strong());
-                if let Some(g) = self
-                    .status
-                    .as_ref()
-                    .and_then(|s| s.get("gpu"))
-                    .filter(|g| g.is_object())
-                {
-                    if let Ok(gpu) = serde_json::from_value::<sys::Gpu>(g.clone()) {
-                        ui.separator();
-                        ui.label(egui::RichText::new(crate::ui::gpu_line(&gpu)).weak());
-                    }
-                }
-            });
-            ui.add_space(4.0);
-        });
-    }
-
-    fn state_badge(&self) -> (String, egui::Color32) {
-        match self.status.as_ref() {
-            Some(st) => {
-                let alive = st
-                    .get("process_alive")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let loaded = st.get("loaded").and_then(|v| v.as_bool()).unwrap_or(false);
-                let health = st.get("health").filter(|h| h.is_object());
-                if alive && loaded {
-                    (
-                        "running - model loaded".to_string(),
-                        egui::Color32::from_rgb(80, 200, 120),
-                    )
-                } else if alive || health.is_some() {
-                    (
-                        "running - loading...".to_string(),
-                        egui::Color32::from_rgb(240, 200, 80),
-                    )
-                } else {
-                    (
-                        "stopped".to_string(),
-                        egui::Color32::from_rgb(220, 110, 110),
-                    )
-                }
-            }
-            None => ("checking...".to_string(), egui::Color32::GRAY),
-        }
-    }
-
-    fn draw_side(&mut self, ctx: &egui::Context) {
-        egui::SidePanel::left("nav")
-            .resizable(false)
-            .default_width(170.0)
-            .show(ctx, |ui| {
-                ui.add_space(8.0);
-                for (tab, label) in [
-                    (Tab::Dashboard, "Dashboard"),
-                    (Tab::Engine, "Engine"),
-                    (Tab::Models, "Models"),
-                    (Tab::Settings, "Settings"),
-                    (Tab::Logs, "Logs"),
-                ] {
-                    if ui.selectable_label(self.tab == tab, label).clicked() {
-                        self.tab = tab;
-                    }
-                }
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.add_space(8.0);
-                    ui.label(
-                        egui::RichText::new(format!("config:\n{}", self.cfg_path.display()))
-                            .weak()
-                            .small(),
-                    );
-                });
-            });
-    }
-
     fn draw_bottom(&mut self, ctx: &egui::Context) {
+        if self.process_job.is_some() || (self.busy.is_none() && self.last_done_ok.is_none()) {
+            return;
+        }
         egui::TopBottomPanel::bottom("jobs").show(ctx, |ui| {
             if let Some(b) = &self.busy {
                 ui.horizontal(|ui| {
@@ -745,8 +746,8 @@ impl App {
                 });
             } else if let Some(ok) = self.last_done_ok {
                 let (msg, col) = match (ok, self.job_log.back()) {
-                    (true, Some(m)) => (m.clone(), egui::Color32::from_rgb(80, 200, 120)),
-                    (false, Some(m)) => (m.clone(), egui::Color32::from_rgb(230, 120, 110)),
+                    (true, Some(m)) => (m.clone(), shell::Palette::of(ui).ready),
+                    (false, Some(m)) => (m.clone(), shell::Palette::of(ui).danger),
                     _ => (String::new(), egui::Color32::GRAY),
                 };
                 if !msg.is_empty() {
@@ -768,7 +769,15 @@ impl App {
 
     fn draw_central(&mut self, ctx: &egui::Context) {
         let mut actions: Vec<Action> = Vec::new();
-        egui::CentralPanel::default().show(ctx, |ui| {
+        let margin = if shell::is_narrow(ctx) { 24 } else { 32 };
+        let frame =
+            egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::same(margin));
+        egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+            if let Some(e) = &self.cfg_error {
+                ui.heading("Could not open the LLMEM configuration");
+                ui.label(e);
+                return;
+            }
             if !self.cfg_exists {
                 self.draw_init(ui, &mut actions);
                 return;
@@ -787,10 +796,10 @@ impl App {
     }
 
     fn draw_init(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        ui.add_space(20.0);
-        ui.heading("First run - set up basalt-manager");
+        ui.heading("Set up LLMEM");
         ui.label("Pick where engines and model packs live, then create the config. Everything can be changed later.");
         ui.add_space(12.0);
+        let path_width = (ui.available_width() - 150.0).clamp(120.0, 420.0);
         egui::Grid::new("init_grid")
             .num_columns(2)
             .spacing([10.0, 8.0])
@@ -798,14 +807,14 @@ impl App {
                 ui.label("Engines directory");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.i_engines_dir)
-                        .desired_width(420.0)
+                        .desired_width(path_width)
                         .hint_text(r"e.g. D:\basalt"),
                 );
                 ui.end_row();
                 ui.label("Models directory");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.i_models_dir)
-                        .desired_width(420.0)
+                        .desired_width(path_width)
                         .hint_text(r"e.g. D:\basalt\models"),
                 );
                 ui.end_row();
@@ -814,150 +823,11 @@ impl App {
                 ui.end_row();
             });
         ui.add_space(10.0);
-        if ui.button("Create config").clicked() {
+        if ui
+            .add_enabled(self.busy.is_none(), egui::Button::new("Create config"))
+            .clicked()
+        {
             actions.push(Action::CreateConfig);
-        }
-    }
-
-    fn draw_dashboard(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        let Some(st) = self.status.clone() else {
-            ui.spinner();
-            ui.label("waiting for status...");
-            return;
-        };
-        let alive = st
-            .get("process_alive")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let busy = self.busy.is_some();
-        let urls = st.get("urls").cloned().unwrap_or(Value::Null);
-        let api = gs(&urls, "api");
-        let ui_url = gs(&urls, "ui");
-
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(!busy && !alive, egui::Button::new("▶  Start server"))
-                .clicked()
-            {
-                actions.push(Action::Start);
-            }
-            if ui
-                .add_enabled(!busy && alive, egui::Button::new("■  Stop"))
-                .clicked()
-            {
-                actions.push(Action::Stop);
-            }
-            if ui
-                .add_enabled(!busy && alive, egui::Button::new("⟳  Restart"))
-                .clicked()
-            {
-                actions.push(Action::Restart);
-            }
-            ui.separator();
-            if ui
-                .add_enabled(!busy, egui::Button::new("Open web UI"))
-                .clicked()
-            {
-                actions.push(Action::OpenUrl(ui_url.clone()));
-            }
-        });
-        ui.add_space(8.0);
-
-        egui::Grid::new("dash_grid")
-            .num_columns(2)
-            .spacing([18.0, 6.0])
-            .show(ui, |ui| {
-                ui.label(egui::RichText::new("Process").weak());
-                let proc_txt = match (st.get("pid").and_then(|v| v.as_u64()), alive) {
-                    (Some(pid), true) => {
-                        format!("running, pid {pid}, since {}", gs(&st, "started"))
-                    }
-                    (_, true) => "answering (not started by bman)".to_string(),
-                    _ => "stopped".to_string(),
-                };
-                ui.label(proc_txt);
-                ui.end_row();
-
-                ui.label(egui::RichText::new("Model").weak());
-                if let Some(h) = st.get("health").filter(|h| h.is_object()) {
-                    let model = gs(h, "model");
-                    let ctx = h
-                        .get("max_context")
-                        .map(|v| v.to_string())
-                        .unwrap_or_else(|| "?".into());
-                    let loaded = h.get("loaded").and_then(|v| v.as_bool()).unwrap_or(false);
-                    ui.label(format!(
-                        "{model}  —  {}  —  ctx {ctx}",
-                        if loaded { "loaded" } else { "loading" }
-                    ));
-                } else {
-                    ui.label(egui::RichText::new("not loaded").weak());
-                }
-                ui.end_row();
-
-                ui.label(egui::RichText::new("Engine").weak());
-                ui.label(format!(
-                    "{}  ({})",
-                    st.get("engine_version")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("not installed"),
-                    st.get("engine_dir")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("not set")
-                ));
-                ui.end_row();
-
-                ui.label(egui::RichText::new("API").weak());
-                ui.horizontal(|ui| {
-                    ui.monospace(api.clone());
-                    if ui.small_button("copy").clicked() {
-                        ui.ctx().copy_text(api.clone());
-                    }
-                });
-                ui.end_row();
-
-                ui.label(egui::RichText::new("Web UI").weak());
-                ui.horizontal(|ui| {
-                    ui.monospace(ui_url.clone());
-                    if ui.small_button("open").clicked() {
-                        actions.push(Action::OpenUrl(ui_url.clone()));
-                    }
-                });
-                ui.end_row();
-
-                if let Some(lan) = urls.get("lan").and_then(|v| v.as_array()) {
-                    if !lan.is_empty() {
-                        ui.label(egui::RichText::new("LAN").weak());
-                        let list: Vec<String> = lan
-                            .iter()
-                            .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                            .collect();
-                        ui.monospace(list.join("   "));
-                        ui.end_row();
-                    }
-                }
-
-                ui.label(egui::RichText::new("Settings").weak());
-                ui.label(crate::ui::args_summary(&self.cfg));
-                ui.end_row();
-            });
-
-        if let Some(g) = st.get("gpu").filter(|g| g.is_object()) {
-            if let Ok(gpu) = serde_json::from_value::<sys::Gpu>(g.clone()) {
-                ui.add_space(10.0);
-                ui.label(egui::RichText::new("GPU").strong());
-                ui.label(crate::ui::gpu_line(&gpu));
-                if let (Some(u), Some(t)) = (gpu.vram_used_mib, gpu.vram_total_mib) {
-                    if t > 0.0 {
-                        ui.add(
-                            egui::ProgressBar::new((u / t) as f32)
-                                .desired_width(360.0)
-                                .text(format!("VRAM {:.1} / {:.1} GiB", u / 1024.0, t / 1024.0)),
-                        );
-                    }
-                }
-            }
         }
     }
 
@@ -987,7 +857,7 @@ impl App {
             if let Some(e) = &self.latest_error {
                 ui.label(
                     egui::RichText::new(format!("check failed: {e}"))
-                        .color(egui::Color32::from_rgb(230, 120, 110)),
+                        .color(shell::Palette::of(ui).danger),
                 );
             }
         });
@@ -1013,15 +883,16 @@ impl App {
             ui.label(egui::RichText::new("(none)").weak());
         }
         for row in self.versions.clone() {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let mark = if row.active { "● " } else { "○ " };
                 ui.monospace(format!("{mark}{}", row.version));
                 ui.label(egui::RichText::new(&row.path).weak().small());
                 if row.active {
-                    ui.label(
-                        egui::RichText::new("active").color(egui::Color32::from_rgb(80, 200, 120)),
-                    );
-                } else if ui.add_enabled(!busy, egui::Button::new("Use")).clicked() {
+                    ui.label(egui::RichText::new("Selected").color(shell::Palette::of(ui).ready));
+                } else if ui
+                    .add_enabled(!busy, egui::Button::new("Use next start"))
+                    .clicked()
+                {
                     actions.push(Action::UseEngine(row.path.clone()));
                 }
             });
@@ -1042,7 +913,7 @@ impl App {
             );
         }
         for p in self.installed.clone() {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let mark = if p.active { "● " } else { "○ " };
                 ui.monospace(format!("{mark}{}", p.name));
                 ui.label(format!(
@@ -1050,13 +921,20 @@ impl App {
                     p.size_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
                 ));
                 if p.active {
-                    ui.label(
-                        egui::RichText::new("active").color(egui::Color32::from_rgb(80, 200, 120)),
-                    );
-                } else if ui.add_enabled(!busy, egui::Button::new("Use")).clicked() {
+                    ui.label(egui::RichText::new("Selected").color(shell::Palette::of(ui).ready));
+                } else if ui
+                    .add_enabled(!busy, egui::Button::new("Use next start"))
+                    .clicked()
+                {
                     actions.push(Action::UsePack(p.path.clone()));
                 }
-                let can_remove = !p.active && !busy;
+                let can_remove = !p.active
+                    && !busy
+                    && self
+                        .live
+                        .view(Instant::now())
+                        .snapshot
+                        .is_some_and(|s| s.can_start);
                 if ui
                     .add_enabled(can_remove, egui::Button::new("Remove"))
                     .clicked()
@@ -1083,7 +961,7 @@ impl App {
         if let Some(e) = &self.remote_error {
             ui.label(
                 egui::RichText::new(format!("fetch failed: {e}"))
-                    .color(egui::Color32::from_rgb(230, 120, 110)),
+                    .color(shell::Palette::of(ui).danger),
             );
         }
         if !self.remote_loaded {
@@ -1138,7 +1016,9 @@ impl App {
         let busy = self.busy.is_some();
         ui.heading("Settings");
         ui.label(egui::RichText::new(format!("saved to {}", self.cfg_path.display())).weak());
+        self.draw_appearance(ui);
         ui.add_space(8.0);
+        let field_width = (ui.available_width() - 182.0).clamp(120.0, 460.0);
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -1148,10 +1028,14 @@ impl App {
                     .show(ui, |ui| {
                         section(ui, "Server");
                         ui.label("API port");
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.s_port).desired_width(80.0),
+                        ui.horizontal_wrapped(|ui| {
+                            ui.set_max_width(field_width);
+                            let port = ui.add(
+                                egui::TextEdit::singleline(&mut self.s_port)
+                                    .id(egui::Id::new("settings-api-port"))
+                                    .desired_width(80.0),
                             );
+                            shell::Palette::of(ui).focus_ring(ui, &port);
                             ui.label(egui::RichText::new("listen address").weak());
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.s_host)
@@ -1162,7 +1046,8 @@ impl App {
                         ui.end_row();
 
                         ui.label("Web UI port");
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.set_max_width(field_width);
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.s_web_port)
                                     .desired_width(80.0)
@@ -1183,7 +1068,8 @@ impl App {
                         ui.add(egui::TextEdit::singleline(&mut self.s_alias).desired_width(140.0));
                         ui.end_row();
                         ui.label("Max context");
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.set_max_width(field_width);
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.s_ctx)
                                     .desired_width(100.0)
@@ -1208,35 +1094,35 @@ impl App {
                         ui.label("Engines directory");
                         ui.add(
                             egui::TextEdit::singleline(&mut self.s_engines_dir)
-                                .desired_width(460.0),
+                                .desired_width(field_width),
                         );
                         ui.end_row();
                         ui.label("Engine directory");
                         ui.add(
-                            egui::TextEdit::singleline(&mut self.s_engine_dir).desired_width(460.0),
+                            egui::TextEdit::singleline(&mut self.s_engine_dir)
+                                .desired_width(field_width),
                         );
                         ui.end_row();
                         ui.label("Models directory");
                         ui.add(
-                            egui::TextEdit::singleline(&mut self.s_models_dir).desired_width(460.0),
+                            egui::TextEdit::singleline(&mut self.s_models_dir)
+                                .desired_width(field_width),
                         );
                         ui.end_row();
                         ui.label("Model pack");
                         ui.add(
-                            egui::TextEdit::singleline(&mut self.s_model_pack).desired_width(460.0),
+                            egui::TextEdit::singleline(&mut self.s_model_pack)
+                                .desired_width(field_width),
                         );
                         ui.end_row();
                     });
                 ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if ui.add_enabled(!busy, egui::Button::new("Save")).clicked() {
-                        actions.push(Action::SaveSettings { restart: false });
-                    }
+                ui.horizontal_wrapped(|ui| {
                     if ui
-                        .add_enabled(!busy, egui::Button::new("Save && restart server"))
+                        .add_enabled(!busy, egui::Button::new("Save for next start"))
                         .clicked()
                     {
-                        actions.push(Action::SaveSettings { restart: true });
+                        actions.push(Action::SaveSettings);
                     }
                     if ui
                         .add_enabled(!busy, egui::Button::new("Reload from config"))
@@ -1277,7 +1163,7 @@ fn section(ui: &mut egui::Ui, title: &str) {
     ui.label(
         egui::RichText::new(title)
             .strong()
-            .color(egui::Color32::from_rgb(130, 180, 240)),
+            .color(shell::Palette::of(ui).action),
     );
     ui.label("");
     ui.end_row();
@@ -1295,11 +1181,13 @@ fn show_path(p: &std::path::Path) -> String {
     }
 }
 
-fn gs(v: &Value, key: &str) -> String {
-    v.get(key)
-        .and_then(|x| x.as_str())
-        .unwrap_or("")
-        .to_string()
+fn save_desktop_config(tx: &Sender<Msg>, path: &std::path::Path, cfg: Value) -> Result<(), String> {
+    if path.exists() {
+        config::load_config(Some(path), true)?;
+    }
+    config::save_config(&cfg, Some(path))?;
+    let _ = tx.send(Msg::Saved(cfg));
+    Ok(())
 }
 
 fn gib(bytes: u64) -> String {
@@ -1313,11 +1201,17 @@ fn gib(bytes: u64) -> String {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain();
-        self.draw_top(ctx);
+        self.poll_health(ctx);
+        self.draw_navigation(ctx);
         self.draw_bottom(ctx);
-        self.draw_side(ctx);
         self.draw_central(ctx);
-        ctx.request_repaint_after(Duration::from_millis(350));
+        ctx.request_repaint_after(Duration::from_millis(150));
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.appearance != self.initial_appearance {
+            self.appearance.save();
+        }
     }
 }
 
@@ -1326,16 +1220,17 @@ pub fn run(config_override: Option<PathBuf>) -> Result<i32, String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1020.0, 700.0])
-            .with_min_inner_size([860.0, 560.0])
-            .with_title("Basalt Manager"),
+            .with_min_inner_size([480.0, 420.0])
+            .with_title("LLMEM"),
         ..Default::default()
     };
     let app = App::new(config_override);
     match eframe::run_native(
-        "Basalt Manager",
+        "LLMEM",
         options,
         Box::new(move |cc| {
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            shell::install(&cc.egui_ctx);
+            app.appearance.apply(&cc.egui_ctx);
             Ok(Box::new(app))
         }),
     ) {
@@ -1364,5 +1259,245 @@ mod tests {
         assert_eq!(app.s_port, "8080");
         assert_eq!(app.s_ctx, "262144");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dashboard_does_not_call_a_loaded_external_model_loading() {
+        let cfg = json!({"host":"127.0.0.1", "port":8123,"model_pack":"alpha-pack.basalt"});
+        let saved = json!({"host":"127.0.0.1", "port":8124,"model_pack":"beta.basalt"});
+        let mut live = Live::new(&cfg);
+        let now = Instant::now();
+        let ready = ready_reply(&live, now);
+        live.accept(ready, now);
+        assert!(!live.retarget_if_idle(&saved, now));
+        let view = live.view(now);
+        assert_eq!(view.badge(), "Ready · External");
+        assert_eq!(view.model(), "alpha");
+        assert_eq!(view.apis()[0].1, "http://127.0.0.1:8123/v1");
+        assert_eq!(view.pending_pack(&saved).as_deref(), Some("beta.basalt"));
+        assert_ne!(view.target.api, DesktopTarget::from_config(&saved).api);
+    }
+
+    fn ready_reply(live: &Live, sampled: Instant) -> Observation {
+        Observation {
+            watch: live.watch(),
+            target: live.watch().selected,
+            sampled,
+            snapshot: server::DesktopSnapshot {
+                phase: Phase::Ready,
+                health: server::DesktopHealth::parse(&json!({"loaded":true,"model":"alpha"})),
+                apis: vec![(
+                    "127.0.0.1:8123".parse().unwrap(),
+                    "http://127.0.0.1:8123/v1".into(),
+                )],
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn failed_expired_and_late_polls_cannot_restore_copy() {
+        let mut live = Live::new(&json!({"host":"127.0.0.1","port":8123}));
+        let t = Instant::now();
+        assert_eq!(live.view(t).badge(), "Checking");
+        live.accept(ready_reply(&live, t), t);
+        let later = t + Duration::from_secs(1);
+        let mut failure = ready_reply(&live, later);
+        failure.snapshot = server::DesktopSnapshot {
+            phase: Phase::Unavailable,
+            ..Default::default()
+        };
+        live.accept(failure, later);
+        live.accept(ready_reply(&live, t), later);
+        assert_eq!(live.view(later).badge(), "Unavailable");
+        assert!(live.view(later).apis().is_empty());
+        let obsolete = ready_reply(&live, later + Duration::from_millis(1));
+        live.invalidate();
+        live.accept(obsolete, later + Duration::from_millis(2));
+        assert!(live.view(later).apis().is_empty());
+        live.accept(ready_reply(&live, later), later);
+        let expired = live.view(later + live::MAX_AGE);
+        assert_eq!(expired.badge(), "Unavailable");
+        assert!(expired.apis().is_empty());
+    }
+
+    #[test]
+    fn saved_endpoint_does_not_replace_the_observed_endpoint_if_ownership_is_lost() {
+        let saved = json!({"host":"127.0.0.1","port":8124,"model_pack":"beta.basalt"});
+        let mut live = Live::new(&saved);
+        let t = Instant::now();
+        let mut reply = ready_reply(&live, t);
+        let original_watch = reply.watch.clone();
+        reply.target.api.port = 8123; // The successful poll followed the retained launch record.
+        live.accept(reply, t);
+        assert_eq!(live.watch().selected.api.port, 8123);
+        assert_eq!(live.view(t).model(), "alpha");
+        assert_eq!(live.view(t).apis()[0].1, "http://127.0.0.1:8123/v1");
+        assert!(!live.retarget_if_idle(&saved, t));
+
+        let later = t + Duration::from_secs(1);
+        let mut lost = ready_reply(&live, later);
+        lost.snapshot = server::DesktopSnapshot {
+            phase: Phase::Unavailable,
+            ..Default::default()
+        };
+        live.accept(lost, later);
+        let mut late = ready_reply(&live, later);
+        late.target = original_watch.selected.clone();
+        late.watch = original_watch;
+        live.accept(late, later);
+        assert_eq!(live.view(later).badge(), "Unavailable");
+        assert_eq!(live.view(later).target.api.port, 8123);
+        assert!(live.view(later).apis().is_empty());
+        assert!(!live.retarget_if_idle(&saved, later));
+    }
+
+    #[test]
+    fn a_confirmed_exited_launch_does_not_keep_the_dashboard_in_a_poll_redirect_loop() {
+        let cfg = json!({"host":"127.0.0.1","port":8123});
+        let saved = json!({"host":"127.0.0.1","port":8124});
+        let mut live = Live::new(&cfg);
+        let now = Instant::now();
+        let mut exited = ready_reply(&live, now);
+        exited.snapshot = server::DesktopSnapshot {
+            phase: Phase::Failed,
+            can_start: true,
+            ..Default::default()
+        };
+        live.accept(exited, now);
+        assert!(!live.retarget_if_idle(&saved, now));
+        assert_eq!(live.view(now).badge(), "Failed");
+        assert_eq!(live.watch().selected.api.port, 8123);
+        assert!(live.view(now).snapshot.unwrap().can_start);
+    }
+
+    #[test]
+    fn desktop_appearance_follows_system_and_keeps_text_and_focus_legible() {
+        fn luma(c: egui::Color32) -> f64 {
+            let channel = |v: u8| {
+                let s = f64::from(v) / 255.0;
+                if s <= 0.04045 {
+                    s / 12.92
+                } else {
+                    ((s + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+        }
+        let contrast = |a, b| {
+            let (a, b) = (luma(a), luma(b));
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        };
+        let ctx = egui::Context::default();
+        shell::install(&ctx);
+        shell::Appearance::System.apply(&ctx);
+        for system in [egui::Theme::Light, egui::Theme::Dark] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    system_theme: Some(system),
+                    ..Default::default()
+                },
+                |ctx| {
+                    assert_eq!(ctx.theme(), system);
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let p = shell::Palette::of(ui);
+                        let rail = ui.visuals().window_fill;
+                        let selected = ui.visuals().selection.bg_fill;
+                        for background in [p.ground, p.panel, rail, p.field, selected] {
+                            assert!(contrast(p.text, background) >= 4.5);
+                            assert!(contrast(p.muted, background) >= 4.5);
+                            assert!(contrast(p.focus, background) >= 3.0);
+                        }
+                        assert!(contrast(p.on_action, p.action) >= 4.5);
+                        for state in [p.ready, p.warning, p.danger] {
+                            assert!(contrast(state, p.panel) >= 4.5);
+                        }
+                    });
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn missing_health_name_progress_and_gpu_stay_unknown() {
+        let mut live = Live::new(&json!({"model_pack":"beta.basalt"}));
+        let t = Instant::now();
+        let mut reply = ready_reply(&live, t);
+        reply.snapshot.health = server::DesktopHealth::parse(&json!({"loaded":true}));
+        live.accept(reply, t);
+        assert_eq!(live.view(t).model(), "Unknown model");
+        let t = t + Duration::from_secs(1);
+        let mut loading = ready_reply(&live, t);
+        loading.snapshot.phase = Phase::Loading;
+        loading.snapshot.health =
+            server::DesktopHealth::parse(&json!({"loaded":false,"loading":true}));
+        live.accept(loading, t);
+        let view = live.view(t + Duration::from_secs(3));
+        assert_eq!(view.badge(), "Loading");
+        assert_eq!(view.elapsed, Some(Duration::from_secs(3)));
+        let health = view.snapshot.unwrap().health.as_ref().unwrap();
+        assert_eq!(
+            (
+                health.model.as_deref(),
+                health.stage.as_deref(),
+                health.percent
+            ),
+            (None, None, None)
+        );
+        assert!(view.apis().is_empty());
+        assert_eq!(dashboard::gpu_readings(None), ["Unknown"; 4]);
+    }
+
+    #[test]
+    fn desktop_actions_defer_selections_and_refuse_direct_external_controls() {
+        let root = std::env::temp_dir().join(format!("desktop-defer-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("config.json");
+        let cfg = json!({"host":"127.0.0.1","port":8123,"model_pack":"alpha-pack.basalt","models_dir":root});
+        config::save_config(&cfg, Some(&path)).unwrap();
+        let beta = root.join("beta.basalt");
+        std::fs::write(&beta, [1]).unwrap();
+        let mut app = App::new(Some(path.clone()));
+        let now = Instant::now();
+        app.live.accept(ready_reply(&app.live, now), now);
+        for action in [
+            ProcessAction::Start,
+            ProcessAction::Stop,
+            ProcessAction::Restart,
+        ] {
+            app.run_action(Action::Process(action));
+            assert!(app.busy.is_none() && app.process_job.is_none());
+            assert_eq!(app.last_done_ok, Some(false));
+        }
+        app.run_action(Action::RemovePack(beta.to_string_lossy().into_owned()));
+        assert!(app.busy.is_none() && beta.is_file());
+        let done = |app: &mut App| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while app.busy.is_some() && Instant::now() < deadline {
+                app.drain();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(app.busy.is_none() && app.process_job.is_none());
+            assert_eq!(app.last_done_ok, Some(true));
+        };
+        app.s_port = "8124".into();
+        app.run_action(Action::UsePack(beta.to_string_lossy().into_owned()));
+        done(&mut app);
+        assert_eq!(app.s_port, "8124");
+        assert_eq!(app.s_model_pack, "beta.basalt");
+        app.run_action(Action::UseEngine(
+            root.join("next-engine").to_string_lossy().into_owned(),
+        ));
+        done(&mut app);
+        app.run_action(Action::SaveSettings);
+        done(&mut app);
+        let saved = config::load_config(Some(&path), true).unwrap();
+        assert_eq!(saved["port"], 8124);
+        assert_eq!(saved["model_pack"], "beta.basalt");
+        assert_eq!(
+            app.live.view(Instant::now()).apis()[0].1,
+            "http://127.0.0.1:8123/v1"
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -7,12 +7,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::fs::File;
 use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 /// The pid/state file recorded by `bman start`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
     pub pid: Option<u32>,
     pub started: Option<String>,
@@ -21,6 +22,8 @@ pub struct State {
     pub host: Option<String>,
     pub port: Option<u16>,
     pub log: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    launch: Option<DesktopLaunch>,
 }
 
 pub fn load_state() -> State {
@@ -364,23 +367,7 @@ pub fn start(
     .map_err(|e| format!("cannot write {}: {e}", serve_path.display()))?;
 
     let log = config::log_path();
-    let mut cmd = Command::new(&binary);
-    cmd.current_dir(&engine_dir)
-        .arg("serve")
-        .arg("--config")
-        .arg(&serve_path);
-    if let Some(extra) = cfg.get("extra_args").and_then(|v| v.as_array()) {
-        for a in extra {
-            if let Some(s) = a.as_str() {
-                cmd.arg(s);
-            } else {
-                cmd.arg(a.to_string());
-            }
-        }
-    }
-    apply_env(&mut cmd, cfg);
-    let mut child =
-        sys::spawn_detached(&mut cmd, &log).map_err(|e| format!("could not start basalt: {e}"))?;
+    let mut child = spawn_serve(cfg, &binary, &engine_dir, &serve_path, &log)?;
     let pid = child.id();
     save_state(&State {
         pid: Some(pid),
@@ -390,6 +377,7 @@ pub fn start(
         host: Some(config::s(cfg, "host")),
         port: Some(config::i(cfg, "port", 8080) as u16),
         log: Some(log.to_string_lossy().to_string()),
+        launch: None,
     })?;
     if !wait {
         if !quiet {
@@ -430,6 +418,31 @@ pub fn start(
         "server did not report loaded within {timeout}s - see {}",
         log.display()
     ))
+}
+
+fn spawn_serve(
+    cfg: &Value,
+    binary: &Path,
+    dir: &Path,
+    router: &Path,
+    log: &Path,
+) -> Result<std::process::Child, String> {
+    let mut cmd = Command::new(binary);
+    cmd.current_dir(dir)
+        .arg("serve")
+        .arg("--config")
+        .arg(router);
+    if let Some(extra) = cfg.get("extra_args").and_then(Value::as_array) {
+        for arg in extra {
+            if let Some(s) = arg.as_str() {
+                cmd.arg(s);
+            } else {
+                cmd.arg(arg.to_string());
+            }
+        }
+    }
+    apply_env(&mut cmd, cfg);
+    sys::spawn_detached(&mut cmd, log).map_err(|e| format!("could not start basalt: {e}"))
 }
 
 /// Stop the server recorded in the state file. Never kills a server bman did not start.
@@ -514,10 +527,619 @@ pub fn status(cfg: &Value) -> Value {
     })
 }
 
+// Desktop observation and lifecycle are intentionally separate from the legacy CLI contract.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DesktopBinding {
+    pub host: String,
+    pub port: u16,
+}
+
+impl DesktopBinding {
+    fn binds(&self) -> Option<Vec<SocketAddr>> {
+        if self.port == 0 {
+            return None;
+        }
+        let host = match self.host.as_str() {
+            "" | "*" => "0.0.0.0",
+            host => host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(host),
+        };
+        let mut addrs: Vec<_> = (host, self.port).to_socket_addrs().ok()?.collect();
+        addrs.sort_unstable();
+        addrs.dedup();
+        (!addrs.is_empty()).then_some(addrs)
+    }
+
+    fn candidates(&self, interfaces: &[IpAddr]) -> Vec<SocketAddr> {
+        let Some(binds) = self.binds() else {
+            return Vec::new();
+        };
+        let mut addrs = Vec::new();
+        for addr in binds {
+            if addr.ip().is_unspecified() {
+                let loopback = [
+                    IpAddr::from(Ipv4Addr::LOCALHOST),
+                    IpAddr::from(Ipv6Addr::LOCALHOST),
+                ];
+                addrs.extend(
+                    loopback
+                        .into_iter()
+                        .chain(interfaces.iter().copied())
+                        .filter(|ip| addr.is_ipv6() || ip.is_ipv4())
+                        .filter(|ip| !ip.is_unspecified() && !ip.is_multicast())
+                        .map(|ip| SocketAddr::new(ip, self.port)),
+                );
+            } else if addr.ip().is_loopback()
+                || interfaces.contains(&addr.ip())
+                || (matches!(self.host.parse::<IpAddr>(), Ok(ip) if ip == addr.ip())
+                    && sys::desktop_bind_available(SocketAddr::new(addr.ip(), 0)))
+            {
+                addrs.push(addr);
+            }
+        }
+        addrs.sort_by_key(|a| (!a.ip().is_loopback(), *a));
+        addrs.dedup();
+        addrs
+    }
+
+    pub fn label(&self) -> String {
+        if let Ok(ip) = self.host.parse::<IpAddr>() {
+            SocketAddr::new(ip, self.port).to_string()
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DesktopTarget {
+    pub api: DesktopBinding,
+    pub web: Option<DesktopBinding>,
+}
+
+impl DesktopTarget {
+    pub fn from_config(cfg: &Value) -> Self {
+        Self::from_router(&json!({
+            "host": config::s(cfg, "host"), "port": cfg.get("port").cloned().unwrap_or(json!(8080)),
+            "web-host": cfg["web"]["host"], "web-port": cfg["web"]["port"],
+        }))
+    }
+
+    fn from_router(server: &Value) -> Self {
+        let port = |key| {
+            server[key]
+                .as_u64()
+                .and_then(|p| u16::try_from(p).ok())
+                .unwrap_or(0)
+        };
+        let host = |key, default: &str| {
+            server[key]
+                .as_str()
+                .filter(|h| !h.is_empty())
+                .unwrap_or(default)
+                .to_owned()
+        };
+        Self {
+            api: DesktopBinding {
+                host: host("host", "0.0.0.0"),
+                port: port("port"),
+            },
+            web: (!server["web-port"].is_null()).then(|| DesktopBinding {
+                host: host("web-host", "127.0.0.1"),
+                port: port("web-port"),
+            }),
+        }
+    }
+
+    fn available(&self) -> bool {
+        // Prove both bindings are available, not just that /health doesn't answer.
+        self.web.as_ref() != Some(&self.api)
+            && std::iter::once(&self.api)
+                .chain(self.web.iter())
+                .all(|binding| {
+                    binding
+                        .binds()
+                        .is_some_and(|addrs| addrs.into_iter().all(sys::desktop_bind_available))
+                })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct DesktopLaunch {
+    identity: sys::ProcessIdentity,
+    target: DesktopTarget,
+    pack: String,
+    started_secs: u64,
+    timeout_secs: u64,
+}
+
+impl State {
+    fn desktop_target(&self) -> Option<DesktopTarget> {
+        self.pid?;
+        let api = DesktopBinding {
+            host: self.host.clone()?,
+            port: self.port?,
+        };
+        match &self.launch {
+            Some(launch) if launch.target.api == api => Some(launch.target.clone()),
+            _ => Some(DesktopTarget { api, web: None }),
+        }
+    }
+
+    fn desktop_launch(&self, state_path: &Path, target: &DesktopTarget) -> Option<&DesktopLaunch> {
+        let launch = self.launch.as_ref()?;
+        let router = std::path::absolute(state_path.with_file_name("serve.json")).ok()?;
+        if &launch.target != target
+            || self.desktop_target().as_ref() != Some(target)
+            || self.pid != Some(launch.identity.pid)
+            || Path::new(self.serve_config.as_deref()?) != router
+            || sys::engine_binary(Path::new(self.engine_dir.as_deref()?))
+                .canonicalize()
+                .ok()?
+                != launch.identity.executable
+            || !launch.identity.is_current()
+        {
+            return None;
+        }
+        let saved: Value = serde_json::from_reader(File::open(router).ok()?).ok()?;
+        (DesktopTarget::from_router(&saved["server"]) == *target
+            && saved["models"][0]["model"].as_str() == Some(&launch.pack))
+        .then_some(launch)
+    }
+}
+
+fn read_desktop_state(path: &Path) -> Result<State, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(State::default()),
+        Err(_) => {
+            return Err("Cannot read the launch record. No process controls are available.".into())
+        }
+    };
+    serde_json::from_str(&text)
+        .map_err(|_| "The launch record is unreadable. No process controls are available.".into())
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DesktopHealth {
+    pub model: Option<String>,
+    pub stage: Option<String>,
+    pub percent: Option<f64>,
+    pub context: Option<u64>,
+    pub error: Option<String>,
+    loaded: bool,
+    loading: bool,
+}
+
+impl DesktopHealth {
+    pub(crate) fn parse(v: &Value) -> Option<Self> {
+        let loaded = v["loaded"].as_bool();
+        let loading = v["loading"].as_bool();
+        let text = |key| {
+            v[key]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+        };
+        let error = text("error").or_else(|| {
+            (v["failed"].as_bool() == Some(true)).then(|| "Basalt reported a failure.".into())
+        });
+        if loaded.is_none() && loading.is_none() && error.is_none() {
+            return None;
+        }
+        Some(Self {
+            model: text("model"),
+            stage: text("stage"),
+            percent: v["percent"].as_f64().filter(|p| (0.0..=100.0).contains(p)),
+            context: v["max_context"].as_u64(),
+            error,
+            loaded: loaded == Some(true),
+            loading: loading.unwrap_or(loaded == Some(false)),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DesktopPhase {
+    #[default]
+    Checking,
+    Stopped,
+    Starting,
+    Loading,
+    Ready,
+    Unavailable,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DesktopOwner {
+    launch: DesktopLaunch,
+    peer: SocketAddr,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DesktopSnapshot {
+    pub phase: DesktopPhase,
+    pub health: Option<DesktopHealth>,
+    pub apis: Vec<(SocketAddr, String)>,
+    pub web: Option<String>,
+    pub owner: Option<DesktopOwner>,
+    pub can_start: bool,
+    pub launch_pack: Option<String>,
+    pub engine_dir: Option<String>,
+    pub elapsed: Option<Duration>,
+    pub reason: Option<String>,
+}
+
+fn api_url(addr: SocketAddr) -> String {
+    format!("http://{addr}/v1")
+}
+
+fn desktop_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .redirects(0)
+        .try_proxy_from_env(false)
+        .timeout(Duration::from_millis(500))
+        .build()
+}
+
+fn health_at(agent: &ureq::Agent, addr: SocketAddr) -> Option<DesktopHealth> {
+    let response = agent.get(&format!("http://{addr}/health")).call().ok()?;
+    if response.status() != 200 {
+        return None;
+    }
+    let mut body = Vec::new();
+    response
+        .into_reader()
+        .take(64 * 1024 + 1)
+        .read_to_end(&mut body)
+        .ok()?;
+    if body.len() > 64 * 1024 {
+        return None;
+    }
+    DesktopHealth::parse(&serde_json::from_slice(&body).ok()?)
+}
+
+fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+pub(crate) fn desktop_observe(
+    path: &Path,
+    selected: &DesktopTarget,
+) -> (DesktopTarget, DesktopSnapshot) {
+    let record = read_desktop_state(path);
+    let target = record
+        .as_ref()
+        .ok()
+        .and_then(State::desktop_target)
+        .unwrap_or_else(|| selected.clone());
+    let watched = observe_target(path, &target, record.as_ref().ok());
+    // A launch/stop occurring during the request supersedes its response, even on the same port.
+    let snapshot = if read_desktop_state(path) == record {
+        watched
+    } else {
+        DesktopSnapshot {
+            phase: DesktopPhase::Unavailable,
+            reason: Some("The launch changed during the check.".into()),
+            ..Default::default()
+        }
+    };
+    (target, snapshot)
+}
+
+fn observe_target(path: &Path, target: &DesktopTarget, state: Option<&State>) -> DesktopSnapshot {
+    use DesktopPhase::*;
+    let interfaces = sys::desktop_ips();
+    let agent = desktop_agent();
+    let candidates = target.api.candidates(&interfaces);
+    let cutoff = Instant::now() + Duration::from_secs(2);
+    let responses: Vec<_> = candidates
+        .iter()
+        .copied()
+        .take_while(|_| Instant::now() < cutoff)
+        .filter_map(|addr| health_at(&agent, addr).map(|h| (addr, h)))
+        .collect();
+    let launch = state.and_then(|s| s.desktop_launch(path, target));
+    // Tie the process to the same address that supplied the displayed state. If /health
+    // is down we can still stop a proven listener, but there is no copy action.
+    let peer = responses.first().map(|(addr, _)| *addr);
+    let owner = launch.and_then(|launch| {
+        peer.filter(|a| launch.identity.serves(*a))
+            .or_else(|| {
+                peer.is_none()
+                    .then(|| {
+                        candidates
+                            .iter()
+                            .copied()
+                            .find(|a| launch.identity.serves(*a))
+                    })
+                    .flatten()
+            })
+            .map(|peer| DesktopOwner {
+                launch: launch.clone(),
+                peer,
+            })
+    });
+    let health = responses.first().map(|(_, h)| h.clone());
+    let elapsed =
+        launch.map(|l| Duration::from_secs(unix_seconds().saturating_sub(l.started_secs)));
+    let available = health.is_none() && target.available();
+    let can_start = state.is_some_and(state_inactive) && available;
+    let starting = available && launch.is_some() && owner.is_none();
+    let loading = health.as_ref().is_some_and(|h| h.loading);
+    let mut reason = health.as_ref().and_then(|h| h.error.clone());
+    let phase = match health.as_ref() {
+        Some(h) if h.error.is_some() => Failed,
+        Some(h) if h.loaded => Ready,
+        _ if (starting || loading)
+            && elapsed
+                .zip(launch)
+                .is_some_and(|(e, l)| e.as_secs() >= l.timeout_secs) =>
+        {
+            reason =
+                Some("Basalt did not report a loaded model before the startup timeout.".into());
+            Failed
+        }
+        _ if loading => Loading,
+        _ if starting => Starting,
+        None if can_start && state.is_some_and(|s| s.pid.is_some()) => {
+            reason = Some("The recorded launch is no longer running.".into());
+            Failed
+        }
+        None if can_start => Stopped,
+        _ => Unavailable,
+    };
+    let apis = if phase == Ready {
+        responses
+            .iter()
+            .filter(|(addr, h)| {
+                h.loaded
+                    && h.error.is_none()
+                    && health.as_ref().is_some_and(|first| first.model == h.model)
+                    && owner
+                        .as_ref()
+                        .is_none_or(|o| o.peer == *addr || o.launch.identity.serves(*addr))
+            })
+            .map(|(addr, _)| (*addr, api_url(*addr)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let web = if phase == Ready {
+        let web_addrs = match &target.web {
+            Some(web) => web.candidates(&interfaces),
+            None => peer.into_iter().collect(),
+        };
+        web_addrs
+            .into_iter()
+            .take_while(|_| Instant::now() < cutoff)
+            .find_map(|addr| {
+                if owner
+                    .as_ref()
+                    .is_some_and(|o| !o.launch.identity.serves(addr))
+                {
+                    return None;
+                }
+                let url = format!("http://{addr}/");
+                agent
+                    .get(&url)
+                    .call()
+                    .ok()
+                    .filter(|r| r.status() < 400)
+                    .map(|_| url)
+            })
+    } else {
+        None
+    };
+    DesktopSnapshot {
+        phase,
+        health,
+        apis,
+        web,
+        can_start,
+        elapsed,
+        reason,
+        launch_pack: launch.map(|l| l.pack.clone()),
+        engine_dir: launch.and_then(|_| state?.engine_dir.clone()),
+        owner,
+    }
+}
+
+fn desktop_lock(path: &Path) -> Result<File, String> {
+    let root = path.parent().ok_or("Missing state directory")?;
+    std::fs::create_dir_all(root).map_err(|e| format!("Cannot create state directory: {e}"))?;
+    let lock = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join("desktop-lifecycle.lock"))
+        .map_err(|e| format!("Cannot open desktop lifecycle lock: {e}"))?;
+    fs2::FileExt::try_lock_exclusive(&lock)
+        .map_err(|_| "Another LLMEM process action is in progress.".to_owned())?;
+    Ok(lock)
+}
+
+fn state_inactive(state: &State) -> bool {
+    let recorded = state.desktop_target();
+    if let Some(launch) = &state.launch {
+        if state.pid != Some(launch.identity.pid) || recorded.as_ref() != Some(&launch.target) {
+            return false;
+        }
+    }
+    state
+        .pid
+        .is_none_or(|pid| recorded.is_some() && sys::desktop_process_gone(pid))
+}
+
+fn ensure_idle(path: &Path, seen: &DesktopTarget, next: &DesktopTarget) -> Result<(), String> {
+    let state = read_desktop_state(path)?;
+    if !state_inactive(&state) {
+        return Err(
+            "The recorded launch is still active or unresolved. LLMEM left it alone.".into(),
+        );
+    }
+    if !seen.available()
+        || (next != seen && !next.available())
+        || state
+            .desktop_target()
+            .is_some_and(|t| t != *seen && t != *next && !t.available())
+    {
+        return Err("An API or web address is occupied or cannot be verified as available.".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn with_desktop_idle<T>(
+    seen: &DesktopTarget,
+    cfg: &Value,
+    effect: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let path = config::state_path();
+    let _lock = desktop_lock(&path)?;
+    ensure_idle(&path, seen, &DesktopTarget::from_config(cfg))?;
+    effect()
+}
+
+pub(crate) fn desktop_start(cfg: &Value, seen: &DesktopTarget) -> Result<(), String> {
+    let path = config::state_path();
+    let _lock = desktop_lock(&path)?;
+    launch_desktop(cfg, seen, &path)
+}
+
+pub(crate) fn desktop_pack_path(path: &Path) -> Option<String> {
+    let path = path.to_str()?;
+    if cfg!(windows) {
+        // Rust canonicalization returns verbatim paths. Keep Basalt's usual slash form.
+        if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+            return Some(format!("//{}", unc.replace('\\', "/")));
+        }
+        return Some(path.trim_start_matches(r"\\?\").replace('\\', "/"));
+    }
+    Some(path.to_owned())
+}
+
+fn launch_desktop(cfg: &Value, seen: &DesktopTarget, state_path: &Path) -> Result<(), String> {
+    let dir = config::active_engine_dir(cfg)?
+        .canonicalize()
+        .map_err(|e| format!("Cannot locate Basalt: {e}"))?;
+    let binary = sys::engine_binary(&dir)
+        .canonicalize()
+        .map_err(|e| format!("Cannot locate the Basalt executable: {e}"))?;
+    let model = config::model_path(cfg)?;
+    if !model.is_file() {
+        return Err(format!("Model pack not found: {}", model.display()));
+    }
+    let model = model
+        .canonicalize()
+        .map_err(|e| format!("Cannot locate the model pack: {e}"))?;
+    let mut router = generate_serve_config(cfg)?;
+    // Keep the launch path stable even though the engine's working directory is different.
+    let pack = desktop_pack_path(&model).ok_or("The pack path is not valid text")?;
+    router["models"][0]["model"] = json!(&pack);
+    let target = DesktopTarget::from_config(cfg);
+    if DesktopTarget::from_router(&router["server"]) != target {
+        return Err("Invalid Basalt listen address or port.".into());
+    }
+    ensure_idle(state_path, seen, &target)?;
+    let router_path = std::path::absolute(config::serve_config_path())
+        .map_err(|e| format!("Cannot resolve the Basalt launch path: {e}"))?;
+    std::fs::write(&router_path, serde_json::to_string_pretty(&router).unwrap())
+        .map_err(|e| format!("Cannot write {}: {e}", router_path.display()))?;
+    // Repeat the guard after writing the router, immediately before spawning.
+    ensure_idle(state_path, seen, &target)?;
+    let log = config::log_path();
+    let mut child = spawn_serve(cfg, &binary, &dir, &router_path, &log)?;
+    let record = (|| {
+        let identity = sys::ProcessIdentity::read(child.id())
+            .filter(|p| p.executable == binary)
+            .ok_or("The launched Basalt executable could not be verified. See Logs.")?;
+        save_state(&State {
+            pid: Some(child.id()),
+            started: Some(now_iso()),
+            engine_dir: Some(dir.to_string_lossy().into_owned()),
+            serve_config: Some(router_path.to_string_lossy().into_owned()),
+            host: Some(target.api.host.clone()),
+            port: Some(target.api.port),
+            log: Some(log.to_string_lossy().into_owned()),
+            launch: Some(DesktopLaunch {
+                identity,
+                target,
+                pack,
+                started_secs: unix_seconds(),
+                timeout_secs: config::i(cfg, "startup_timeout", 300).max(1) as u64,
+            }),
+        })
+    })();
+    if record.is_err() {
+        // This is our freshly spawned, unreaped Child, not a recorded PID.
+        let _ = child.kill();
+    }
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    record
+}
+
+fn still_owns(path: &Path, owner: &DesktopOwner) -> bool {
+    read_desktop_state(path).ok().is_some_and(|s| {
+        s.desktop_launch(path, &owner.launch.target) == Some(&owner.launch)
+            && owner
+                .launch
+                .target
+                .api
+                .candidates(&sys::desktop_ips())
+                .contains(&owner.peer)
+            && owner.launch.identity.serves(owner.peer)
+    })
+}
+
+fn stop_desktop(path: &Path, owner: &DesktopOwner) -> Result<(), String> {
+    if !owner.launch.identity.terminate(|| still_owns(path, owner)) {
+        return Err("Ownership changed or Basalt did not exit. No replacement was started.".into());
+    }
+    if read_desktop_state(path)?.launch.as_ref() != Some(&owner.launch) {
+        return Err("The launch record changed. No replacement was started.".into());
+    }
+    std::fs::remove_file(path).map_err(|e| format!("Could not clear the stopped launch: {e}"))
+}
+
+pub(crate) fn desktop_stop(owner: &DesktopOwner, restart: Option<&Value>) -> Result<(), String> {
+    let path = config::state_path();
+    let _lock = desktop_lock(&path)?;
+    if let Some(cfg) = restart {
+        let model = config::model_path(cfg)?
+            .canonicalize()
+            .map_err(|e| format!("Cannot locate the selected pack: {e}"))?;
+        let binary = sys::engine_binary(&config::active_engine_dir(cfg)?)
+            .canonicalize()
+            .map_err(|e| format!("Cannot locate Basalt: {e}"))?;
+        if DesktopTarget::from_config(cfg) != owner.launch.target
+            || desktop_pack_path(&model).as_deref() != Some(&owner.launch.pack)
+            || binary != owner.launch.identity.executable
+        {
+            return Err(
+                "Saved launch changes are pending. Stop and start separately to use them.".into(),
+            );
+        }
+    }
+    stop_desktop(&path, owner)?;
+    if let Some(cfg) = restart {
+        launch_desktop(cfg, &owner.launch.target, &path)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::net::TcpListener;
 
     #[test]
     fn serve_config_engine_args_and_server() {
@@ -571,6 +1193,186 @@ mod tests {
             u3["ui_lan"].as_array().unwrap().len(),
             u3["lan"].as_array().unwrap().len()
         );
+    }
+
+    #[test]
+    fn desktop_reports_only_the_verified_api_listener() {
+        let cfg = json!({"host":"192.0.2.12", "port":8123,
+                         "web":{"host":"127.0.0.1", "port":8125}});
+        let lan = "192.0.2.12".parse().unwrap();
+        let target = DesktopTarget::from_config(&cfg);
+        let interface = target.api.candidates(&[lan]);
+        assert_eq!(interface.len(), 1);
+        assert!(!interface[0].ip().is_loopback());
+        assert_eq!(api_url(interface[0]), "http://192.0.2.12:8123/v1");
+        let mut wildcard = target.api;
+        wildcard.host = "0.0.0.0".into();
+        let addresses: Vec<_> = wildcard
+            .candidates(&[lan])
+            .into_iter()
+            .map(api_url)
+            .collect();
+        assert_eq!(
+            addresses,
+            ["http://127.0.0.1:8123/v1", "http://192.0.2.12:8123/v1"]
+        );
+        wildcard.host = "::".into();
+        assert!(wildcard
+            .candidates(&[lan])
+            .into_iter()
+            .map(api_url)
+            .any(|u| u == "http://[::1]:8123/v1"));
+    }
+
+    fn local_http(listener: TcpListener, body: &str) -> std::thread::JoinHandle<()> {
+        use std::io::Write;
+        listener.set_nonblocking(true).unwrap();
+        let body = body.to_owned();
+        std::thread::spawn(move || {
+            let end = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < end {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    stream
+                        .set_read_timeout(Some(Duration::from_millis(200)))
+                        .unwrap();
+                    let mut buffer = [0; 4096];
+                    if stream.read(&mut buffer).unwrap_or(0) > 0 {
+                        let _ = write!(stream, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                        return;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })
+    }
+
+    #[test]
+    fn desktop_poll_distinguishes_ready_loading_failed_and_occupied() {
+        let no_record =
+            std::env::temp_dir().join(format!("none-desktop-{}.json", std::process::id()));
+        for (body, phase) in [
+            (r#"{"model":"alpha","loaded":true}"#, DesktopPhase::Ready),
+            (
+                r#"{"loaded":false,"stage":"mapping","percent":0}"#,
+                DesktopPhase::Loading,
+            ),
+            (
+                r#"{"loaded":false,"error":"fixture failed"}"#,
+                DesktopPhase::Failed,
+            ),
+            (
+                r#"{"status":"not a health response"}"#,
+                DesktopPhase::Unavailable,
+            ),
+        ] {
+            let api = TcpListener::bind("127.0.0.1:0").unwrap();
+            let web = TcpListener::bind("127.0.0.1:0").unwrap();
+            let api_addr = api.local_addr().unwrap();
+            let web_addr = web.local_addr().unwrap();
+            let selected = DesktopTarget::from_config(
+                &json!({"host":"127.0.0.1", "port":api_addr.port(), "web":{"port":web_addr.port()}}),
+            );
+            assert!(ensure_idle(&no_record, &selected, &selected).is_err());
+            // Keep the listener occupied even after the request worker exits.
+            let api_job = local_http(api.try_clone().unwrap(), body);
+            let web_job = (phase == DesktopPhase::Ready)
+                .then(|| local_http(web.try_clone().unwrap(), "web fixture"));
+            let (observed, snapshot) = desktop_observe(&no_record, &selected);
+            assert_eq!(selected, observed);
+            assert_eq!(snapshot.phase, phase);
+            assert!(snapshot.owner.is_none() && !snapshot.can_start);
+            if phase == DesktopPhase::Ready {
+                assert_eq!(snapshot.apis, [(api_addr, format!("http://{api_addr}/v1"))]);
+                assert_eq!(snapshot.web, Some(format!("http://{web_addr}/")));
+            } else {
+                assert!(snapshot.apis.is_empty() && snapshot.web.is_none());
+            }
+            if phase == DesktopPhase::Loading {
+                let h = snapshot.health.unwrap();
+                assert_eq!(h.percent, Some(0.0));
+                assert_eq!(h.stage.as_deref(), Some("mapping"));
+            }
+            api_job.join().unwrap();
+            if let Some(job) = web_job {
+                job.join().unwrap();
+            }
+            drop((api, web));
+            assert_eq!(
+                desktop_observe(&no_record, &selected).1.phase,
+                DesktopPhase::Stopped
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn desktop_worker_refuses_missing_reused_mismatched_and_lost_ownership() {
+        let root = std::env::temp_dir().join(format!("desktop-owner-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.join("bin")).unwrap();
+        let identity = sys::ProcessIdentity::read(std::process::id()).unwrap();
+        std::os::unix::fs::symlink(&identity.executable, sys::engine_binary(&root)).unwrap();
+        let path = root.join("server.json");
+        let router = root.join("serve.json");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = listener.local_addr().unwrap();
+        let pack = root
+            .join("alpha-pack.basalt")
+            .to_string_lossy()
+            .into_owned();
+        let target = DesktopTarget::from_config(&json!({"host":"127.0.0.1", "port":peer.port()}));
+        let launch = DesktopLaunch {
+            identity,
+            target: target.clone(),
+            pack: pack.clone(),
+            started_secs: unix_seconds(),
+            timeout_secs: 60,
+        };
+        let owner = DesktopOwner {
+            launch: launch.clone(),
+            peer,
+        };
+        let state = State {
+            pid: Some(launch.identity.pid),
+            host: Some(target.api.host.clone()),
+            port: Some(peer.port()),
+            serve_config: Some(router.to_string_lossy().into_owned()),
+            engine_dir: Some(root.to_string_lossy().into_owned()),
+            launch: Some(launch),
+            ..Default::default()
+        };
+        std::fs::write(
+            &router,
+            json!({"server":{"host":"127.0.0.1","port":peer.port()},"models":[{"model":pack}]})
+                .to_string(),
+        )
+        .unwrap();
+        assert!(stop_desktop(&path, &owner).is_err());
+        let mut reused = json!(state);
+        reused["launch"]["identity"]["creation"] = json!("different creation");
+        std::fs::write(&path, reused.to_string()).unwrap();
+        assert!(stop_desktop(&path, &owner).is_err());
+        assert!(ensure_idle(&path, &target, &target).is_err());
+        let mut mismatch = json!(state);
+        mismatch["port"] = json!(peer.port() ^ 1);
+        std::fs::write(&path, mismatch.to_string()).unwrap();
+        assert!(stop_desktop(&path, &owner).is_err());
+        std::fs::write(&path, json!(state).to_string()).unwrap();
+        assert!(
+            still_owns(&path, &owner),
+            "fixture matches while being painted"
+        );
+        drop(listener);
+        assert!(
+            stop_desktop(&path, &owner).is_err(),
+            "worker cannot stop after the same process stopped serving the endpoint"
+        );
+        assert_eq!(read_desktop_state(&path).unwrap(), state);
+        assert_eq!(
+            desktop_observe(&path, &target).1.phase,
+            DesktopPhase::Starting
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
