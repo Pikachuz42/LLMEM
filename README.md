@@ -67,6 +67,13 @@ Long operations run on worker threads, so the window never blocks; model downloa
 
 Screenshots are from a source build with sample data: the engine, GPU readings and catalog entries are made up. The v1.0.0 release downloads still have the previous interface.
 
+### Known issues
+
+These affect the desktop app built from `main`. Fixes are in progress.
+
+* **A failed restart can be reported as fixed.** If *Apply with restart*, an engine switch or a model switch times out, and the replacement later answers with a different model, the app can report success and drop **Restore**. The same can happen if the replacement reports ready and immediately exits. Check the model name and server state on the Dashboard.
+* **Removing a pack from a linked models folder.** If the link is pointed somewhere else at the moment the removal runs, a file other than the one you confirmed could be deleted. Found in review, not reproduced. Do not change the link while removing packs.
+
 ## Build from source
 
 Requires Rust (any recent stable) to build. Then:
