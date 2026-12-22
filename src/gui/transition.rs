@@ -1,6 +1,6 @@
 //! Consent and health-confirmed model/engine transitions. Nothing retries implicitly.
 use super::{
-    dialog, egui, library::action_button, saved, server, shell, App, Instant, Msg, Phase,
+    dialog, egui, library::action_button, saved, server, shell, sys, App, Instant, Msg, Phase,
     ProcessAction, Tab,
 };
 use server::{DesktopOwner, DesktopRestore, DesktopRun, DesktopSelection};
@@ -34,15 +34,26 @@ impl Attempt {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct PendingReady {
+    description: String,
+    expected_model: Option<String>,
+    identity: sys::ProcessIdentity,
+}
+
 pub(super) enum Transition {
     Working(String),
     Waiting {
-        description: String,
-        expected_model: Option<String>,
+        pending: PendingReady,
         restore: Option<DesktopRestore>,
         began: Instant,
     },
-    Failed(String, Option<DesktopRestore>),
+    Failed {
+        error: String,
+        restore: Option<DesktopRestore>,
+        // Only failures after launch can be superseded by health from that replacement.
+        pending: Option<PendingReady>,
+    },
     Ready(String),
 }
 
@@ -174,7 +185,11 @@ impl App {
         if self.busy.is_some() || self.has_prompt() {
             return;
         }
-        let Some(Transition::Failed(_, Some(restore))) = &self.transition else {
+        let Some(Transition::Failed {
+            restore: Some(restore),
+            ..
+        }) = &self.transition
+        else {
             return;
         };
         let view = self.live.view(Instant::now());
@@ -226,54 +241,93 @@ impl App {
         self.next_poll = Instant::now();
         match result {
             Ok(run) => {
-                self.remember_launch(run);
-                self.transition = Some(Transition::Waiting {
+                let pending = PendingReady {
                     description,
                     expected_model,
+                    identity: run.identity().clone(),
+                };
+                self.remember_launch(run);
+                self.transition = Some(Transition::Waiting {
+                    pending,
                     restore,
                     began: self.next_poll,
                 });
             }
-            Err(error) => self.fail_transition(format!("{description} failed: {error}"), restore),
+            Err(error) => {
+                self.fail_transition(format!("{description} failed: {error}"), restore, None)
+            }
         }
     }
 
-    fn fail_transition(&mut self, error: String, restore: Option<DesktopRestore>) {
+    fn fail_transition(
+        &mut self,
+        error: String,
+        restore: Option<DesktopRestore>,
+        pending: Option<PendingReady>,
+    ) {
         self.busy = None;
         self.process_failed = true;
         self.logs.diagnostic(error.clone());
-        self.transition = Some(Transition::Failed(error, restore));
+        self.transition = Some(Transition::Failed {
+            error,
+            restore,
+            pending,
+        });
     }
 
     pub(super) fn settle_transition(&mut self, now: Instant) {
-        let Some(Transition::Waiting {
-            description,
-            expected_model,
-            restore,
-            began,
-        }) = &self.transition
+        let (pending, waiting) = match &self.transition {
+            Some(Transition::Waiting {
+                pending,
+                restore,
+                began,
+            }) => (pending, Some((restore, *began))),
+            Some(Transition::Failed {
+                pending: Some(pending),
+                ..
+            }) => (pending, None),
+            _ => return,
+        };
+        let Some(run) = self
+            .active_run
+            .as_ref()
+            .filter(|run| run.identity() == &pending.identity)
         else {
             return;
         };
-        let Some(run) = &self.active_run else { return };
         let view = self.live.view(now);
-        let reason = if let Some(snapshot) = view.snapshot.filter(|s| run.matches(s)) {
+        let owned = view.snapshot.filter(|s| run.matches(s));
+        if owned
+            .filter(|s| s.phase == Phase::Ready)
+            .and_then(|s| s.health.as_ref())
+            .is_some_and(|h| {
+                pending
+                    .expected_model
+                    .as_deref()
+                    .is_none_or(|model| h.model.as_deref() == Some(model))
+            })
+        {
+            // Late health must not release a separate job begun after the failure.
+            if waiting.is_some() {
+                self.busy = None;
+            }
+            self.process_failed = false;
+            self.transition = Some(Transition::Ready(match &pending.expected_model {
+                Some(model) => format!("Restored {model} · Verified with live health"),
+                None => format!(
+                    "{} complete · Verified with live health",
+                    pending.description
+                ),
+            }));
+            return;
+        }
+
+        let Some((restore, began)) = waiting else {
+            return;
+        };
+        let reason = if let Some(snapshot) = owned {
             match snapshot.phase {
-                Phase::Ready => {
-                    let name = snapshot.health.as_ref().and_then(|h| h.model.as_deref());
-                    if expected_model
-                        .as_deref()
-                        .is_none_or(|model| name == Some(model))
-                    {
-                        self.busy = None;
-                        self.transition = Some(Transition::Ready(match expected_model {
-                            Some(model) => format!("Restored {model} · Verified with live health"),
-                            None => format!("{description} complete · Verified with live health"),
-                        }));
-                        return;
-                    }
-                    Some("Fresh health did not match the previous model. Check the live server before retrying.".into())
-                }
+                Phase::Ready => Some("Fresh health did not match the previous model. Check the live server before retrying.".into()),
                 Phase::Failed => Some(
                     snapshot
                         .reason
@@ -288,13 +342,17 @@ impl App {
             None
         };
         let reason = reason.or_else(|| {
-            (now.saturating_duration_since(*began) >= run.timeout()).then(|| {
+            (now.saturating_duration_since(began) >= run.timeout()).then(|| {
                 "No matching ready health before timeout. LLMEM did not start another process."
                     .to_owned()
             })
         });
         if let Some(reason) = reason {
-            self.fail_transition(format!("{description} failed: {reason}"), restore.clone());
+            self.fail_transition(
+                format!("{} failed: {reason}", pending.description),
+                restore.clone(),
+                Some(pending.clone()),
+            );
         }
     }
 
@@ -305,7 +363,11 @@ impl App {
         let p = shell::Palette::of(ui);
         let mut restore_now = false;
         match transition {
-            Transition::Working(s) | Transition::Waiting { description: s, .. } => {
+            Transition::Working(s)
+            | Transition::Waiting {
+                pending: PendingReady { description: s, .. },
+                ..
+            } => {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     let text = format!("Waiting for live health · {s}");
@@ -313,7 +375,7 @@ impl App {
                 });
             }
             Transition::Ready(s) => shell::one_line(ui, egui::RichText::new(s).color(p.ready), s),
-            Transition::Failed(error, restore) => {
+            Transition::Failed { error, restore, .. } => {
                 shell::one_line(ui, egui::RichText::new(error).color(p.danger), error);
                 ui.horizontal_wrapped(|ui| {
                     let logs = ui.link("View logs");

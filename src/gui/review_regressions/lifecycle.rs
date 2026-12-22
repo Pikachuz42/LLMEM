@@ -2,8 +2,8 @@
 use super::*;
 use std::{env, net::TcpListener, path::Path, process::Command, thread};
 
-// Like the native proof fixture: read the emitted router once, report its actual context,
-// omit the alias, and reject B. Built by the existing Rust toolchain, without dependencies.
+// Like the native proof fixture: read the emitted router once and report its context.
+// Normally omit the alias and reject B; the late-Ready cases drive health through a fixture file.
 const ENGINE: &str = r##"
 use std::{fs, io::{Read, Write}, net::TcpListener, path::PathBuf, time::{Duration, Instant}};
 fn main() {
@@ -34,6 +34,10 @@ fn main() {
             if n == 0 { continue }
             let body = if !req.starts_with(b"GET /health ") {
                 "web fixture".to_owned()
+            } else if let Ok(mode) = fs::read_to_string(router.with_file_name("test-health")) {
+                let loaded = mode != "loading" || (!beta && ctx != 8192);
+                let model = if mode == "wrong" { "unexpected" } else if beta { "beta" } else { "alpha" };
+                format!("{{\"loaded\":{loaded},\"model\":\"{model}\",\"max_context\":{ctx}}}")
             } else if beta {
                 failed_at.get_or_insert_with(Instant::now);
                 r#"{"loaded":false,"error":"fixture B load failed"}"#.to_owned()
@@ -58,6 +62,82 @@ fn reopened_custom_options_preserve_the_live_recipe() {
     isolated("lifecycle-custom", |dir| exercise(dir, true));
 }
 
+#[test]
+fn late_ready_custom_apply_clears_the_failure_and_allows_review() {
+    isolated("late-apply", |root| {
+        let (mut app, ctx, pid) = timed_out_replacement(root, true);
+        verify_late_ready(&mut app, &ctx, pid, "alpha", "custom Apply");
+        app.s_ctx = "6144".into();
+        app.run_action(Action::ApplySettings(egui::Id::new("next-apply")));
+        wait(&mut app, &ctx, "next Apply can be reviewed", |app| {
+            matches!(
+                app.form.confirm.as_ref().map(|p| &p.value),
+                Some(settings::Confirm::Apply(_))
+            )
+        });
+        assert_eq!(launches(), 2, "review alone never starts another process");
+    });
+}
+
+#[test]
+fn late_ready_model_switch_clears_the_failure_only_for_owned_health() {
+    isolated("late-switch", |root| {
+        let (mut app, ctx, pid) = timed_out_replacement(root, false);
+        let state = config::state_path();
+        let missing = state.with_file_name("test-hidden-record");
+        fs::rename(&state, &missing).unwrap();
+        fs::write(state.with_file_name("test-health"), "ready").unwrap();
+        wait(
+            &mut app,
+            &ctx,
+            "same PID's Ready health without ownership",
+            |app| {
+                let view = app.live.view(Instant::now());
+                view.phase == Phase::Ready && view.snapshot.is_some_and(|s| s.owner.is_none())
+            },
+        );
+        assert!(has_failed_restore(&app, "timeout"));
+        assert_eq!(launches(), 2);
+        fs::rename(missing, state).unwrap();
+        verify_late_ready(&mut app, &ctx, pid, "beta", "model switch");
+        assert_eq!(launches(), 2);
+    });
+}
+
+#[test]
+fn late_ready_restore_still_requires_the_expected_model() {
+    isolated("late-restore", |root| {
+        let (mut app, ctx, pid) = timed_out_replacement(root, false);
+        app.run_action(Action::Process(ProcessAction::Stop));
+        wait(&mut app, &ctx, "failed B exited before Restore", |app| {
+            sys::desktop_process_gone(pid)
+                && app
+                    .live
+                    .view(Instant::now())
+                    .snapshot
+                    .is_some_and(|s| s.can_start)
+        });
+        assert!(has_failed_restore(&app, "timeout"));
+        fs::write(config::state_path().with_file_name("test-health"), "wrong").unwrap();
+        let restore = point(&mut app, &ctx, "Restore alpha");
+        click(&mut app, &ctx, restore);
+        wait(
+            &mut app,
+            &ctx,
+            "owned Ready but the wrong restored model",
+            |app| {
+                has_failed_restore(app, "did not match the previous model")
+                    && app.live.view(Instant::now()).model() == "unexpected"
+            },
+        );
+        let restored = app.active_run.as_ref().unwrap().identity().pid;
+        assert_ne!(pid, restored);
+        assert_eq!(launches(), 3);
+        verify_late_ready(&mut app, &ctx, restored, "alpha", "Restore");
+        assert_eq!(launches(), 3);
+    });
+}
+
 fn isolated(name: &str, exercise: impl FnOnce(&Path)) {
     // A child test isolates the paths; never mutate the test runner's global environment.
     const SANDBOX: &str = "LLMEM_TEST_LIFECYCLE_SANDBOX";
@@ -80,6 +160,8 @@ fn isolated(name: &str, exercise: impl FnOnce(&Path)) {
         "CARGO_HOME",
         "RUSTUP_HOME",
         "RUSTUP_TOOLCHAIN",
+        "DO_NOT_TRACK",
+        "TZ",
     ] {
         if let Some(value) = env::var_os(key) {
             cmd.env(key, value);
@@ -213,7 +295,7 @@ fn restart_refused(app: &mut App, ctx: &egui::Context, pid: u32) {
     });
 }
 
-fn exercise(root: &Path, custom: bool) {
+fn fixture_engine(root: &Path) -> PathBuf {
     let dir = root.join("engine");
     fs::create_dir_all(dir.join("bin")).unwrap();
     let fixture = root.join("fixture.rs");
@@ -231,11 +313,137 @@ fn exercise(root: &Path, custom: bool) {
         "{}",
         String::from_utf8_lossy(&built.stderr)
     );
+    fs::write(root.join("alpha.basalt"), b"A").unwrap();
+    fs::write(root.join("beta.basalt"), b"B").unwrap();
+    dir
+}
+
+fn with_options(mut cfg: Value) -> Value {
+    cfg["env"] = json!({"LLMEM_TEST_OVERRIDE":"synthetic-private-marker-r4"});
+    cfg["extra_args"] = json!(["--fixture-extra", "fixture-value"]);
+    cfg
+}
+
+fn has_failed_restore(app: &App, diagnostic: &str) -> bool {
+    matches!(&app.transition,
+        Some(transition::Transition::Failed { error, restore: Some(_), .. }) if error.contains(diagnostic))
+}
+
+fn launches() -> usize {
+    fs::read_to_string(config::log_path())
+        .unwrap()
+        .lines()
+        .filter(|l| *l == "fixture bound")
+        .count()
+}
+
+fn timed_out_replacement(root: &Path, custom_apply: bool) -> (App, egui::Context, u32) {
+    let dir = fixture_engine(root);
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let path = config::config_path();
+    let initial = json!({"host":"127.0.0.1", "port":port, "models_dir":root, "engine_dir":dir,
+        "model_pack":"alpha.basalt", "model_alias":"alpha", "startup_timeout":1,
+        "engine_args":{"max-context":262144}});
+    let initial = if custom_apply {
+        with_options(initial)
+    } else {
+        initial
+    };
+    fs::write(&path, initial.to_string()).unwrap();
+    fs::write(
+        config::state_path().with_file_name("test-health"),
+        "loading",
+    )
+    .unwrap();
+    let ctx = context();
+    let mut app = App::new(Some(path.clone()));
+    wait(&mut app, &ctx, "late Ready fixture idle", |app| {
+        app.live.view(Instant::now()).phase == Phase::Stopped
+    });
+    app.run_action(Action::Process(ProcessAction::Start));
+    wait(&mut app, &ctx, "initial owned alpha Ready", |app| {
+        app.active_run.as_ref().is_some_and(|run| {
+            let view = app.live.view(Instant::now());
+            view.model() == "alpha"
+                && view.phase == Phase::Ready
+                && view.snapshot.is_some_and(|snapshot| run.matches(snapshot))
+        })
+    });
+    let first = app.active_run.as_ref().unwrap().identity().pid;
+    drop(app);
+    let mut app = reopen_ready(&path, &ctx);
+    let accept = if custom_apply {
+        app.tab = Tab::Settings;
+        app.s_ctx = "8192".into();
+        app.run_action(Action::ApplySettings(egui::Id::new("late-apply")));
+        wait(&mut app, &ctx, "reviewed custom Apply", |app| {
+            matches!(
+                app.form.confirm.as_ref().map(|p| &p.value),
+                Some(settings::Confirm::Apply(_))
+            )
+        });
+        "Restart Basalt"
+    } else {
+        app.run_action(Action::UsePack(
+            root.join("beta.basalt").to_string_lossy().into_owned(),
+            egui::Id::new("late-switch"),
+        ));
+        "Switch and restart"
+    };
+    let confirm = point(&mut app, &ctx, accept);
+    click(&mut app, &ctx, confirm);
+    wait(
+        &mut app,
+        &ctx,
+        "replacement times out but is still owned",
+        |app| {
+            has_failed_restore(app, "timeout")
+                && app.live.view(Instant::now()).snapshot.is_some_and(|s| {
+                    s.phase != Phase::Ready
+                        && !s.can_start
+                        && app.active_run.as_ref().is_some_and(|run| run.matches(s))
+                })
+        },
+    );
+    let pid = app.active_run.as_ref().unwrap().identity().pid;
+    assert_ne!(pid, first);
+    assert!(sys::desktop_process_gone(first) && !sys::desktop_process_gone(pid));
+    assert_eq!(launches(), 2);
+    (app, ctx, pid)
+}
+
+fn verify_late_ready(app: &mut App, ctx: &egui::Context, pid: u32, model: &str, operation: &str) {
+    let state = config::state_path();
+    let record = fs::read(&state).unwrap();
+    fs::write(state.with_file_name("test-health"), "ready").unwrap();
+    wait(app, ctx, "same owned PID is now Ready", |app| {
+        let view = app.live.view(Instant::now());
+        view.phase == Phase::Ready
+            && view.model() == model
+            && view.snapshot.is_some_and(|s| {
+                app.active_run
+                    .as_ref()
+                    .is_some_and(|run| run.identity().pid == pid && run.matches(s))
+            })
+    });
+    assert_eq!(fs::read(state).unwrap(), record);
+    assert!(
+        matches!(&app.transition, Some(transition::Transition::Ready(_))),
+        "{operation} must clear the obsolete failure and Restore when the same owned PID is Ready"
+    );
+    assert!(!app.process_failed);
+    println!("{operation}: timed-out or failed PID {pid} is now verified Ready as {model}");
+}
+
+fn exercise(root: &Path, custom: bool) {
+    let dir = fixture_engine(root);
     let alpha = root.join("alpha.basalt");
-    fs::write(&alpha, b"A").unwrap();
     let canonical_alpha = alpha.canonicalize().unwrap();
     let beta = root.join("beta.basalt");
-    fs::write(&beta, b"B").unwrap();
     let reserve_api = TcpListener::bind("127.0.0.1:0").unwrap();
     let reserve_next = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = reserve_api.local_addr().unwrap().port();
@@ -244,11 +452,6 @@ fn exercise(root: &Path, custom: bool) {
     let path = config::config_path();
     let mut initial = json!({"host":"127.0.0.1", "port":port, "models_dir":root, "engine_dir":dir,
         "model_pack":"alpha.basalt", "engine_args":{"max-context":262144}});
-    let with_options = |mut cfg: Value| {
-        cfg["env"] = json!({"LLMEM_TEST_OVERRIDE":"synthetic-private-marker-r4"});
-        cfg["extra_args"] = json!(["--fixture-extra", "fixture-value"]);
-        cfg
-    };
     if custom {
         initial = with_options(initial);
     }
@@ -386,8 +589,7 @@ fn exercise(root: &Path, custom: bool) {
     let confirm = point(&mut app, &ctx, "Switch and restart");
     click(&mut app, &ctx, confirm);
     wait(&mut app, &ctx, "failed B launch", |app| {
-        matches!(&app.transition,
-        Some(transition::Transition::Failed(reason, _)) if reason.contains("fixture B load failed"))
+        has_failed_restore(app, "fixture B load failed")
     });
     assert!(sys::desktop_process_gone(third));
     let started_b: Value =

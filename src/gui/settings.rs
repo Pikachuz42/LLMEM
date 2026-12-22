@@ -390,7 +390,10 @@ impl App {
         let view = self.live.view(Instant::now());
         if matches!(
             self.transition,
-            Some(transition::Transition::Failed(_, Some(_)))
+            Some(transition::Transition::Failed {
+                restore: Some(_),
+                ..
+            })
         ) {
             return Err("Resolve the failed restart or restore before applying settings.");
         }

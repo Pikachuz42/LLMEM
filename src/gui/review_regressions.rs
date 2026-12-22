@@ -180,7 +180,11 @@ fn long_transition_diagnostic_leaves_log_action_visible() {
         "Switch failed: {}",
         "a very long fixture directory/".repeat(72)
     );
-    app.transition = Some(transition::Transition::Failed(long, None));
+    app.transition = Some(transition::Transition::Failed {
+        error: long,
+        restore: None,
+        pending: None,
+    });
     let ctx = context();
     let size = egui::vec2(480.0, 420.0);
     let _ = frame(&mut app, &ctx, size, vec![]);
