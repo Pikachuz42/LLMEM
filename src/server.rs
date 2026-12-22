@@ -663,6 +663,11 @@ struct DesktopLaunch {
     default_spawn_router_hash: Option<[u8; 32]>,
 }
 
+struct DesktopRouter {
+    value: Value,
+    sealed: bool,
+}
+
 impl State {
     fn desktop_target(&self) -> Option<DesktopTarget> {
         self.pid?;
@@ -685,7 +690,7 @@ impl State {
         &self,
         state_path: &Path,
         target: &DesktopTarget,
-    ) -> Option<(&DesktopLaunch, Value)> {
+    ) -> Option<(&DesktopLaunch, DesktopRouter)> {
         let launch = self.launch.as_ref()?;
         let router = std::path::absolute(state_path.with_file_name("serve.json")).ok()?;
         if &launch.target != target
@@ -700,10 +705,23 @@ impl State {
         {
             return None;
         }
-        let saved: Value = serde_json::from_reader(File::open(router).ok()?).ok()?;
+        let mut file = File::open(router).ok()?;
+        let mtime = file.metadata().ok().and_then(|m| m.modified().ok());
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).ok()?;
+        let saved: Value = serde_json::from_slice(&bytes).ok()?;
+        let sealed = mtime.is_some()
+            && mtime == launch.default_spawn_router_mtime
+            && launch.default_spawn_router_hash == Some(router_hash(&bytes));
         (DesktopTarget::from_router(&saved["server"]) == *target
             && saved["models"][0]["model"].as_str() == Some(&launch.pack))
-        .then_some((launch, saved))
+        .then_some((
+            launch,
+            DesktopRouter {
+                value: saved,
+                sealed,
+            },
+        ))
     }
 }
 
@@ -780,13 +798,7 @@ pub(crate) struct DesktopOwner {
     peer: SocketAddr,
 }
 
-impl DesktopOwner {
-    pub fn replay_known(&self, run: Option<&DesktopRun>) -> bool {
-        run.is_some_and(|r| r.launch == self.launch)
-            || (self.launch.default_spawn_router_mtime.is_some()
-                && self.launch.default_spawn_router_hash.is_some())
-    }
-}
+pub(crate) const DESKTOP_REPLAY_UNAVAILABLE: &str = "The previous launch options cannot be verified for replay. Stop then Start interrupts service and uses saved settings and selections.";
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DesktopSnapshot {
@@ -795,12 +807,28 @@ pub(crate) struct DesktopSnapshot {
     pub apis: Vec<(SocketAddr, String)>,
     pub web: Option<String>,
     pub owner: Option<DesktopOwner>,
+    pub watched_launch: Option<sys::ProcessIdentity>,
+    pub watch_exited: bool,
     pub can_start: bool,
     pub launch_pack: Option<String>,
     pub engine_dir: Option<String>,
     pub elapsed: Option<Duration>,
     pub reason: Option<String>,
-    pub settings: Vec<(&'static str, Value)>,
+    pub sealed_settings: Option<DesktopSettings>,
+}
+
+impl DesktopSnapshot {
+    pub fn replay_known(&self, remembered: Option<&DesktopRun>) -> bool {
+        remembered.is_some_and(|run| run.matches(self)) || self.sealed_settings.is_some()
+    }
+
+    pub fn launch_settings(&self, remembered: Option<&DesktopRun>) -> Option<DesktopSettings> {
+        if let Some(run) = remembered.filter(|run| run.matches(self)) {
+            Some(desktop_settings(&run.recipe.router))
+        } else {
+            self.sealed_settings.clone()
+        }
+    }
 }
 
 fn api_url(addr: SocketAddr) -> String {
@@ -842,30 +870,36 @@ fn unix_seconds() -> u64 {
 pub(crate) fn desktop_observe(
     path: &Path,
     selected: &DesktopTarget,
+    watching: Option<&sys::ProcessIdentity>,
 ) -> (DesktopTarget, DesktopSnapshot) {
     let record = read_desktop_state(path);
     let state = record.as_ref().ok();
-    // The selected target is the configured or already pinned address. A legacy
-    // or dead record can still block Start, but cannot redirect observation.
-    let alternate = state.and_then(|state| {
-        let target = &state.launch.as_ref()?.target;
-        if target == selected {
-            return None;
+    let exited = watching.is_some_and(|p| sys::desktop_process_gone(p.pid));
+    let pinned = watching.filter(|_| !exited);
+    let evidence = state
+        .and_then(|s| s.desktop_launch_router(path, &s.launch.as_ref()?.target))
+        .filter(|(launch, _)| {
+            pinned.is_none_or(|p| *p == launch.identity && selected == &launch.target)
+        });
+    // A corroborated launch can choose what to watch before it listens, but
+    // not supply health or process controls. A lost record is not proof of exit.
+    let target = evidence
+        .as_ref()
+        .map_or(selected, |(launch, _)| &launch.target);
+    let watched = if pinned.is_some() && evidence.is_none() {
+        DesktopSnapshot {
+            phase: DesktopPhase::Unavailable,
+            reason: Some(
+                "The watched launch could not be verified. Waiting for confirmed exit.".into(),
+            ),
+            ..Default::default()
         }
-        let launch = state.desktop_launch(path, target)?;
-        target
-            .api
-            .candidates(&sys::desktop_ips())
-            .into_iter()
-            .any(|addr| launch.identity.serves(addr))
-            .then_some(target)
-    });
-    let (target, watched) = alternate
-        .and_then(|target| {
-            let watched = observe_target(path, target, state);
-            watched.owner.is_some().then_some((target, watched))
-        })
-        .unwrap_or_else(|| (selected, observe_target(path, selected, state)));
+    } else {
+        let watch_exited = exited && evidence.is_none();
+        let mut snapshot = observe_target(target, state, evidence);
+        snapshot.watch_exited = watch_exited;
+        snapshot
+    };
     // A launch/stop occurring during the request supersedes its response, even on the same port.
     if read_desktop_state(path) == record {
         (target.clone(), watched)
@@ -881,20 +915,30 @@ pub(crate) fn desktop_observe(
     }
 }
 
-fn observe_target(path: &Path, target: &DesktopTarget, state: Option<&State>) -> DesktopSnapshot {
+fn observe_target(
+    target: &DesktopTarget,
+    state: Option<&State>,
+    evidence: Option<(&DesktopLaunch, DesktopRouter)>,
+) -> DesktopSnapshot {
     use DesktopPhase::*;
     let interfaces = sys::desktop_ips();
     let agent = desktop_agent();
     let candidates = target.api.candidates(&interfaces);
     let cutoff = Instant::now() + Duration::from_secs(2);
-    let responses: Vec<_> = candidates
+    let launch = evidence.as_ref().map(|(launch, _)| *launch);
+    let mut responses: Vec<_> = candidates
         .iter()
         .copied()
         .take_while(|_| Instant::now() < cutoff)
-        .filter_map(|addr| health_at(&agent, addr).map(|h| (addr, h)))
+        .filter_map(|addr| {
+            let owns = || launch.is_none_or(|l| l.identity.serves(addr));
+            owns()
+                .then(|| health_at(&agent, addr))
+                .flatten()
+                .filter(|_| owns())
+                .map(|h| (addr, h))
+        })
         .collect();
-    let evidence = state.and_then(|s| s.desktop_launch_router(path, target));
-    let launch = evidence.as_ref().map(|(launch, _)| *launch);
     // Tie the process to the same address that supplied the displayed state. If /health
     // is down we can still stop a proven listener, but there is no copy action.
     let peer = responses.first().map(|(addr, _)| *addr);
@@ -915,11 +959,14 @@ fn observe_target(path: &Path, target: &DesktopTarget, state: Option<&State>) ->
                 peer,
             })
     });
+    if launch.is_some() && owner.is_none() {
+        responses.clear();
+    }
     let health = responses.first().map(|(_, h)| h.clone());
     let elapsed =
         launch.map(|l| Duration::from_secs(unix_seconds().saturating_sub(l.started_secs)));
     let available = health.is_none() && target.available();
-    let can_start = state.is_some_and(state_inactive) && available;
+    let can_start = launch.is_none() && state.is_some_and(state_inactive) && available;
     let starting = available && launch.is_some() && owner.is_none();
     let loading = health.as_ref().is_some_and(|h| h.loading);
     let mut reason = health.as_ref().and_then(|h| h.error.clone());
@@ -994,21 +1041,13 @@ fn observe_target(path: &Path, target: &DesktopTarget, state: Option<&State>) ->
         can_start,
         elapsed,
         reason,
+        watched_launch: launch.map(|l| l.identity.clone()),
+        watch_exited: false,
         launch_pack: launch.map(|l| l.pack.clone()),
         engine_dir: launch.and_then(|_| state?.engine_dir.clone()),
-        settings: evidence
-            .filter(|_| owner.is_some())
-            .map(|(_, router)| {
-                // Exposed scalar fields only; do not keep the router or spawn overrides here.
-                SETTINGS_FIELDS
-                    .iter()
-                    .filter_map(|&(key, group, field)| {
-                        let v = &settings_group(&router, group)[field];
-                        (!v.is_array() && !v.is_object()).then(|| (key, v.clone()))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
+        sealed_settings: evidence
+            .filter(|(_, router)| owner.is_some() && router.sealed)
+            .map(|(_, router)| desktop_settings(&router.value)),
         owner,
     }
 }
@@ -1070,7 +1109,7 @@ pub(crate) fn with_desktop_pack_guard<T>(
         ensure_idle(&path, seen, &selected)?;
         return effect(None);
     }
-    let (target, observation) = desktop_observe(&path, seen);
+    let (target, observation) = desktop_observe(&path, seen, None);
     let owner = observation
         .owner
         .filter(|owner| &target == seen && still_owns(&path, owner))
@@ -1123,6 +1162,17 @@ const SETTINGS_FIELDS: &[(&str, &str, &str)] = &[
 ];
 
 pub(crate) type DesktopSettings = Vec<(&'static str, Value)>;
+
+fn desktop_settings(router: &Value) -> DesktopSettings {
+    // Only the exposed scalar fields; never project spawn overrides.
+    SETTINGS_FIELDS
+        .iter()
+        .filter_map(|&(key, group, field)| {
+            let v = &settings_group(router, group)[field];
+            (!v.is_array() && !v.is_object()).then(|| (key, v.clone()))
+        })
+        .collect()
+}
 
 fn settings_group<'a>(router: &'a Value, group: &str) -> &'a Value {
     if group == "models" {
@@ -1346,6 +1396,10 @@ pub(crate) struct DesktopRun {
 impl DesktopRun {
     pub fn target(&self) -> &DesktopTarget {
         &self.launch.target
+    }
+
+    pub fn identity(&self) -> &sys::ProcessIdentity {
+        &self.launch.identity
     }
 
     pub fn matches(&self, snapshot: &DesktopSnapshot) -> bool {
@@ -1589,37 +1643,24 @@ fn live_recipe(
     remembered: Option<DesktopRun>,
 ) -> Result<DesktopRecipe, String> {
     let state = read_desktop_state(path)?;
-    if state.desktop_launch(path, &owner.launch.target) != Some(&owner.launch) {
-        return Err("Launch ownership changed; no process was stopped.".into());
-    }
-    let router_path = path.with_file_name("serve.json");
-    let mut file =
-        File::open(&router_path).map_err(|e| format!("Cannot read the live router: {e}"))?;
-    let mtime = file.metadata().ok().and_then(|m| m.modified().ok());
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .map_err(|e| format!("Cannot read the live router: {e}"))?;
-    let router: Value =
-        serde_json::from_slice(&bytes).map_err(|e| format!("Cannot read the live router: {e}"))?;
+    let (_, router) = state
+        .desktop_launch_router(path, &owner.launch.target)
+        .filter(|(launch, _)| *launch == &owner.launch)
+        .ok_or("Launch ownership changed; no process was stopped.")?;
     if let Some(run) = remembered.filter(|run| run.launch == owner.launch) {
-        return if run.recipe.router == router {
+        return if run.recipe.router == router.value {
             Ok(run.recipe)
         } else {
             Err("The live router changed. No process was stopped.".into())
         };
     }
-    if mtime.is_none()
-        || mtime != owner.launch.default_spawn_router_mtime
-        || owner.launch.default_spawn_router_hash != Some(router_hash(&bytes))
-    {
-        return Err(
-            "The live launch options are unknown. Only a next-start selection is safe.".into(),
-        );
+    if !router.sealed {
+        return Err(DESKTOP_REPLAY_UNAVAILABLE.into());
     }
     Ok(DesktopRecipe {
         dir: PathBuf::from(state.engine_dir.ok_or("No verified engine directory.")?),
         binary: owner.launch.identity.executable.clone(),
-        router,
+        router: router.value,
         options: Value::Null,
         timeout_secs: owner.launch.timeout_secs,
     })
@@ -1848,7 +1889,7 @@ mod tests {
             let api_job = local_http(api.try_clone().unwrap(), body);
             let web_job = (phase == DesktopPhase::Ready)
                 .then(|| local_http(web.try_clone().unwrap(), "web fixture"));
-            let (observed, snapshot) = desktop_observe(&no_record, &selected);
+            let (observed, snapshot) = desktop_observe(&no_record, &selected, None);
             assert_eq!(selected, observed);
             assert_eq!(snapshot.phase, phase);
             assert!(snapshot.owner.is_none() && !snapshot.can_start);
@@ -1869,7 +1910,7 @@ mod tests {
             }
             drop((api, web));
             assert_eq!(
-                desktop_observe(&no_record, &selected).1.phase,
+                desktop_observe(&no_record, &selected, None).1.phase,
                 DesktopPhase::Stopped
             );
         }
@@ -1904,7 +1945,7 @@ mod tests {
                 r#"{"loaded":true,"model":"fixture"}"#,
             );
             let web_job = local_http(web.try_clone().unwrap(), "synthetic web");
-            let (observed, snap) = desktop_observe(&path, &selected);
+            let (observed, snap) = desktop_observe(&path, &selected, None);
             assert!(!snap.can_start && snap.owner.is_none());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
             got.push((
@@ -1986,9 +2027,21 @@ mod tests {
         );
         assert_eq!(read_desktop_state(&path).unwrap(), state);
         assert_eq!(
-            desktop_observe(&path, &target).1.phase,
+            desktop_observe(&path, &target, None).1.phase,
             DesktopPhase::Starting
         );
+        let pending = DesktopTarget::from_config(&json!({"host":"127.0.0.1", "port":0}));
+        let (observed, starting) = desktop_observe(&path, &pending, None);
+        assert_eq!(
+            observed, target,
+            "the next-start config cannot hide an owned startup"
+        );
+        assert_eq!(starting.phase, DesktopPhase::Starting);
+        assert!(starting.owner.is_none() && starting.apis.is_empty() && !starting.can_start);
+        std::fs::remove_file(&path).unwrap();
+        let (_, unresolved) = desktop_observe(&path, &observed, starting.watched_launch.as_ref());
+        assert_eq!(unresolved.phase, DesktopPhase::Unavailable);
+        assert!(!unresolved.watch_exited && !unresolved.can_start);
         std::fs::remove_dir_all(root).unwrap();
     }
 

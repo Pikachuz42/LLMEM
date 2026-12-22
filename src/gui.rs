@@ -55,7 +55,7 @@ enum Msg {
     Directory(u64, paths::Listing),
     ApplyReview(Box<Result<dialog::Prompt<settings::Confirm>, String>>),
     LogTail(Vec<String>),
-    Versions(engine::Inventory),
+    Versions(u64, engine::Inventory),
     Installed(u64, library::Inventory),
     Latest(u64, String, Result<String, String>),
     RunningVersion(Box<server::DesktopOwner>, Option<String>),
@@ -121,7 +121,7 @@ pub struct App {
     logs: logs::Logs,
     form: settings::Form,
     installed: Option<library::Inventory>,
-    pack_revision: u64,
+    inventory_revision: u64,
     engine: engine::Engine,
     library: library::Library,
     download_review: Option<dialog::Prompt<transfer::Review>>,
@@ -182,7 +182,7 @@ impl App {
                     break;
                 }
                 let _ = tx.send(Msg::Installed(revision, library::scan(&cfg)));
-                let _ = tx.send(Msg::Versions(engine::scan(&cfg)));
+                let _ = tx.send(Msg::Versions(revision, engine::scan(&cfg)));
                 std::thread::sleep(Duration::from_secs(2));
             });
         }
@@ -225,7 +225,7 @@ impl App {
             logs,
             form: settings::Form::default(),
             installed: None,
-            pack_revision: 0,
+            inventory_revision: 0,
             engine: engine::Engine::default(),
             library: library::Library::default(),
             download_review: None,
@@ -493,14 +493,23 @@ impl App {
                 Msg::Status(observed) => {
                     self.polling = false;
                     let now = Instant::now();
-                    self.live.accept(*observed, now);
-                    if let Some(error) = self
-                        .live
-                        .view(now)
-                        .snapshot
-                        .and_then(|s| s.health.as_ref()?.error.as_ref())
-                    {
-                        self.logs.diagnostic(error.clone());
+                    if !self.live.accept(*observed, now) {
+                        continue;
+                    }
+                    if let Some(s) = self.live.view(now).snapshot {
+                        if let Some(error) = s.reason.as_ref().filter(|_| s.phase == Phase::Failed)
+                        {
+                            self.logs.diagnostic(error.clone());
+                        } else if s.watch_exited {
+                            self.logs
+                                .diagnostic("The watched Basalt launch exited.".into());
+                        }
+                        if s.watch_exited {
+                            // An attempted switch may still need to offer Restore. Settle
+                            // its failure before invalidating the old endpoint observation.
+                            self.settle_transition(now);
+                            self.active_run = None;
+                        }
                     }
                     if self.live.retarget_if_idle(&self.cfg, now) {
                         self.next_poll = now;
@@ -537,9 +546,13 @@ impl App {
                 Msg::Launched(run) => self.remember_launch(*run),
                 Msg::Attempt(attempt) => self.receive_attempt(*attempt),
                 Msg::LogTail(lines) => self.logs.receive(lines),
-                Msg::Versions(rows) => self.engine.inventory = Some(rows),
+                Msg::Versions(revision, rows) => {
+                    if revision == self.inventory_revision {
+                        self.engine.inventory = Some(rows);
+                    }
+                }
                 Msg::Installed(revision, packs) => {
-                    if revision == self.pack_revision {
+                    if revision == self.inventory_revision {
                         self.installed = Some(packs);
                     }
                 }
@@ -580,7 +593,7 @@ impl App {
     }
 
     fn remember_launch(&mut self, run: server::DesktopRun) {
-        self.live.follow_launch(run.target());
+        self.live.follow_launch(&run);
         self.active_run = Some(run);
     }
 
@@ -591,15 +604,22 @@ impl App {
         if self.cfg.get("hf_author") != cfg.get("hf_author") {
             self.library.reset();
         }
-        if library::source(&self.cfg) != library::source(&cfg) {
-            self.pack_revision += 1;
+        let packs_changed = library::source(&self.cfg) != library::source(&cfg);
+        let engines_changed = engine::source(&self.cfg) != engine::source(&cfg);
+        if packs_changed || engines_changed {
+            self.inventory_revision += 1;
+        }
+        if packs_changed {
             self.installed = None;
+        }
+        if engines_changed {
+            self.engine.inventory = None;
         }
         let previous = self.cfg_exists.then(|| self.cfg.clone());
         self.sync_clean_fields(previous.as_ref(), &cfg, drafts);
         self.cfg = cfg;
         if let Ok(mut shared) = self.shared.lock() {
-            *shared = (self.cfg.clone(), self.pack_revision);
+            *shared = (self.cfg.clone(), self.inventory_revision);
         }
         if !self.cfg_exists {
             self.cfg_exists = true;
@@ -626,8 +646,11 @@ impl App {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let (target, snapshot) =
-                server::desktop_observe(&config::state_path(), &watch.selected);
+            let (target, snapshot) = server::desktop_observe(
+                &config::state_path(),
+                &watch.selected,
+                watch.launch.as_ref(),
+            );
             let _ = tx.send(Msg::Status(Box::new(Observation {
                 watch,
                 target,
@@ -1365,7 +1388,7 @@ mod tests {
     }
 
     #[test]
-    fn a_confirmed_exited_launch_does_not_keep_the_dashboard_in_a_poll_redirect_loop() {
+    fn only_proven_exit_releases_the_failed_watch_without_a_redirect_loop() {
         let cfg = json!({"host":"127.0.0.1","port":8123});
         let saved = json!({"host":"127.0.0.1","port":8124});
         let mut live = Live::new(&cfg);
@@ -1381,6 +1404,21 @@ mod tests {
         assert_eq!(live.view(now).badge(), "Failed");
         assert_eq!(live.watch().selected.api.port, 8123);
         assert!(live.view(now).snapshot.unwrap().can_start);
+
+        let later = now + Duration::from_secs(1);
+        let mut confirmed = ready_reply(&live, later);
+        let stale = ready_reply(&live, later);
+        confirmed.snapshot = server::DesktopSnapshot {
+            phase: Phase::Unavailable, // Exit is proven even if the old port is occupied.
+            watch_exited: true,
+            ..Default::default()
+        };
+        assert!(live.accept(confirmed, later));
+        assert!(live.retarget_if_idle(&saved, later));
+        assert!(!live.accept(stale, later));
+        assert_eq!(live.watch().selected.api.port, 8124);
+        assert!(live.view(later).apis().is_empty());
+        assert!(!live.retarget_if_idle(&saved, later));
     }
 
     #[test]

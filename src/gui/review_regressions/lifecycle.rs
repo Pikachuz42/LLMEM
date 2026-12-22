@@ -1,0 +1,298 @@
+//! Real Linux process/health checks through the desktop actions, without a real engine.
+use super::*;
+use std::{env, net::TcpListener, path::Path, process::Command, thread};
+
+// Like the native proof fixture: read the emitted router once, report its actual context,
+// omit the alias, and reject B. Built by the existing Rust toolchain, without dependencies.
+const ENGINE: &str = r##"
+use std::{fs, io::{Read, Write}, net::TcpListener, path::PathBuf, time::{Duration, Instant}};
+fn main() {
+    let args: Vec<_> = std::env::args_os().collect();
+    assert_eq!(args.len(), 4);
+    assert_eq!(&args[1], "serve");
+    assert_eq!(&args[2], "--config");
+    let router = PathBuf::from(&args[3]);
+    let config = fs::read_to_string(&router).unwrap();
+    let number = |key: &str| config.split_once(key).unwrap().1.trim_start()
+        .split(|c: char| !c.is_ascii_digit()).next().unwrap().parse::<u64>().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", number("\"port\":") as u16)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    println!("fixture bound");
+    let beta = config.contains("/beta.basalt\"");
+    let ctx = number("\"max-context\":");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut failed_at = None::<Instant>;
+    while Instant::now() < deadline && !router.with_file_name("test-exit").exists()
+        && failed_at.is_none_or(|at| at.elapsed() < Duration::from_millis(400)) {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut req = [0; 1024];
+            stream.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+            let Ok(n) = stream.read(&mut req) else { continue };
+            if n == 0 { continue }
+            let body = if !req.starts_with(b"GET /health ") {
+                "web fixture".to_owned()
+            } else if beta {
+                failed_at.get_or_insert_with(Instant::now);
+                r#"{"loaded":false,"error":"fixture B load failed"}"#.to_owned()
+            } else {
+                format!("{{\"loaded\":true,\"max_context\":{ctx}}}")
+            };
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        } else {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+"##;
+
+#[test]
+fn ordinary_restart_and_unnamed_restore_launch_the_verified_recipe() {
+    // A child test isolates the paths; never mutate the test runner's global environment.
+    const SANDBOX: &str = "LLMEM_TEST_LIFECYCLE_SANDBOX";
+    if let Some(dir) = env::var_os(SANDBOX) {
+        let dir = PathBuf::from(dir);
+        assert_eq!(fs::read(dir.join("fixture-only")).unwrap(), b"desktop test");
+        assert_eq!(config::state_dir(), dir.join("state"));
+        assert_eq!(config::config_path(), dir.join("explicit.json"));
+        exercise(&dir);
+        return;
+    }
+    let dir = root("lifecycle-process");
+    fs::write(dir.join("fixture-only"), b"desktop test").unwrap();
+    let name = thread::current().name().unwrap().to_owned();
+    let mut cmd = Command::new(env::current_exe().unwrap());
+    cmd.env_clear().args(["--exact", &name, "--nocapture"]);
+    for key in [
+        "PATH",
+        "RUSTC",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "RUSTUP_TOOLCHAIN",
+    ] {
+        if let Some(value) = env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    if env::var_os("RUSTUP_HOME").is_none() {
+        cmd.env("RUSTUP_HOME", config::home().join(".rustup"));
+    }
+    for (key, subdir) in [
+        ("HOME", "home"),
+        ("USERPROFILE", "home"),
+        ("APPDATA", "data"),
+        ("LOCALAPPDATA", "data"),
+        ("XDG_DATA_HOME", "data"),
+        ("XDG_DATA_DIRS", "data"),
+        ("XDG_STATE_HOME", "state"),
+        ("XDG_CONFIG_HOME", "config"),
+        ("XDG_CONFIG_DIRS", "config"),
+        ("XDG_CACHE_HOME", "cache"),
+        ("XDG_RUNTIME_DIR", "runtime"),
+        ("TMPDIR", "tmp"),
+        (config::STATE_ENV, "state"),
+    ] {
+        fs::create_dir_all(dir.join(subdir)).unwrap();
+        cmd.env(key, dir.join(subdir));
+    }
+    let result = cmd
+        .env(SANDBOX, &dir)
+        .env(config::CONFIG_ENV, dir.join("explicit.json"))
+        .output()
+        .unwrap();
+    // Also release a fixture on assertion failure; it has a bounded lifetime regardless.
+    fs::write(dir.join("state/test-exit"), b"").unwrap();
+    let output = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        result.status.success() && output.contains("1 passed"),
+        "{output}\n{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    print!("{output}");
+}
+
+fn wait(app: &mut App, ctx: &egui::Context, label: &str, done: impl Fn(&App) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.drain();
+        app.settle_transition(Instant::now());
+        if done(app) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{label}: {:?}",
+            app.live.view(Instant::now()).snapshot
+        );
+        app.next_poll = Instant::now();
+        app.poll_health(ctx);
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+const SIZE: Vec2 = Vec2::new(640.0, 560.0);
+fn point(app: &mut App, ctx: &egui::Context, text: &str) -> Pos2 {
+    let _ = frame(app, ctx, SIZE, vec![]);
+    labels(&frame(app, ctx, SIZE, vec![]))
+        .into_iter()
+        .find_map(|(label, rect)| (label == text).then(|| rect.center()))
+        .unwrap_or_else(|| panic!("missing visible action {text}"))
+}
+
+fn click(app: &mut App, ctx: &egui::Context, pos: Pos2) {
+    for pressed in [true, false] {
+        let _ = frame(
+            app,
+            ctx,
+            SIZE,
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+    }
+}
+
+fn exercise(root: &Path) {
+    let dir = root.join("engine");
+    fs::create_dir_all(dir.join("bin")).unwrap();
+    let fixture = root.join("fixture.rs");
+    // The fixture itself includes a raw JSON failure string.
+    fs::write(&fixture, ENGINE).unwrap();
+    let built = Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .arg("--edition=2021")
+        .arg(&fixture)
+        .arg("-o")
+        .arg(sys::engine_binary(&dir))
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    fs::write(root.join("alpha.basalt"), b"A").unwrap();
+    let beta = root.join("beta.basalt");
+    fs::write(&beta, b"B").unwrap();
+    let reserve_api = TcpListener::bind("127.0.0.1:0").unwrap();
+    let reserve_next = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = reserve_api.local_addr().unwrap().port();
+    let next_port = reserve_next.local_addr().unwrap().port();
+    drop(reserve_api);
+    let path = config::config_path();
+    let initial = json!({"host":"127.0.0.1", "port":port, "models_dir":root, "engine_dir":dir,
+        "model_pack":"alpha.basalt", "engine_args":{"max-context":262144}});
+    let read_saved = || serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap();
+    fs::write(&path, initial.to_string()).unwrap();
+    let ctx = context();
+    let mut app = App::new(Some(path.clone()));
+    wait(&mut app, &ctx, "idle fixture", |app| {
+        app.live.view(Instant::now()).phase == Phase::Stopped
+    });
+    app.run_action(Action::Process(ProcessAction::Start));
+    let ready = |app: &mut App, ctx: &egui::Context| {
+        wait(app, ctx, "fresh owned Ready", |app| {
+            let view = app.live.view(Instant::now());
+            view.phase == Phase::Ready
+                && app
+                    .active_run
+                    .as_ref()
+                    .is_some_and(|run| view.snapshot.is_some_and(|s| run.matches(s)))
+                && app.installed.is_some()
+                && app.engine.inventory.is_some()
+        });
+        let view = app.live.view(Instant::now());
+        assert_eq!(view.model(), "Unknown model");
+        assert_eq!(view.apis()[0].1, format!("http://127.0.0.1:{port}/v1"));
+        let snap = view.snapshot.unwrap();
+        assert_eq!(snap.health.as_ref().unwrap().context, Some(262144));
+        assert_eq!(
+            snap.launch_pack.as_deref(),
+            root.join("alpha.basalt").to_str()
+        );
+        app.active_run.as_ref().unwrap().identity().pid
+    };
+    let first = ready(&mut app, &ctx);
+    app.s_ctx = "8192".into();
+    app.run_action(Action::SaveSettings);
+    wait(&mut app, &ctx, "pending Save completed", |app| {
+        app.busy.is_none()
+    });
+    let mut pending = initial;
+    pending["engine_args"]["max-context"] = json!(8192);
+    assert_eq!(read_saved(), pending);
+    assert_eq!(ready(&mut app, &ctx), first);
+    let restart = point(&mut app, &ctx, "Restart");
+    click(&mut app, &ctx, restart);
+    let second = ready(&mut app, &ctx);
+    assert_ne!(first, second);
+    assert!(sys::desktop_process_gone(first));
+    assert_eq!(read_saved(), pending);
+
+    let ctx = context();
+    drop(app);
+    let mut app = App::new(Some(path.clone()));
+    wait(&mut app, &ctx, "reopened with verified launch", |app| {
+        let view = app.live.view(Instant::now());
+        view.phase == Phase::Ready
+            && view.snapshot.is_some_and(|s| s.replay_known(None))
+            && app.installed.is_some()
+            && app.engine.inventory.is_some()
+    });
+    let restart = point(&mut app, &ctx, "Restart");
+    pending["port"] = json!(next_port);
+    pending["engine_args"]["max-context"] = json!(6144);
+    drop(reserve_next);
+    fs::write(&path, pending.to_string()).unwrap();
+    click(&mut app, &ctx, restart);
+    let third = ready(&mut app, &ctx);
+    assert_ne!(second, third);
+    assert!(sys::desktop_process_gone(second));
+    assert_eq!(read_saved(), pending);
+
+    app.run_action(Action::UsePack(
+        beta.to_string_lossy().into_owned(),
+        egui::Id::new("fixture"),
+    ));
+    let confirm = point(&mut app, &ctx, "Switch and restart");
+    click(&mut app, &ctx, confirm);
+    wait(&mut app, &ctx, "failed B launch", |app| {
+        matches!(&app.transition,
+        Some(transition::Transition::Failed(reason, _)) if reason.contains("fixture B load failed"))
+    });
+    assert!(sys::desktop_process_gone(third));
+    let started_b: Value =
+        serde_json::from_slice(&fs::read(config::state_path()).unwrap()).unwrap();
+    let b_pid = started_b["pid"].as_u64().unwrap() as u32;
+    assert_ne!(b_pid, third);
+    assert_eq!(started_b["launch"]["pack"], json!(beta));
+    assert_eq!(read_saved()["model_pack"], "beta.basalt");
+    wait(&mut app, &ctx, "B exited", |app| {
+        sys::desktop_process_gone(b_pid)
+            && app
+                .live
+                .view(Instant::now())
+                .snapshot
+                .is_some_and(|s| s.can_start)
+    });
+    let restore = point(&mut app, &ctx, "Restore alpha.basalt");
+    click(&mut app, &ctx, restore);
+    let restored = ready(&mut app, &ctx);
+    assert!(![first, second, third, b_pid].contains(&restored));
+    assert!(matches!(
+        &app.transition,
+        Some(transition::Transition::Ready(_))
+    ));
+    assert_eq!(read_saved(), pending);
+    let log = fs::read_to_string(config::log_path()).unwrap();
+    assert_eq!(log.lines().filter(|l| *l == "fixture bound").count(), 5);
+    app.run_action(Action::Process(ProcessAction::Stop));
+    wait(&mut app, &ctx, "explicit Stop", |_| {
+        sys::desktop_process_gone(restored) && !config::state_path().exists()
+    });
+    println!("Verified five launches (A, two unchanged Restarts, failed B, explicit restored A); saved context 6144 versus verified unnamed A health 262144");
+}

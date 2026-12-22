@@ -13,7 +13,7 @@ pub(super) struct Inventory {
     rows: Vec<(String, String)>, // version from installed release name, canonical directory
 }
 
-fn source(cfg: &Value) -> (String, String) {
+pub(super) fn source(cfg: &Value) -> (String, String) {
     (config::s(cfg, "engines_dir"), config::s(cfg, "engine_dir"))
 }
 
@@ -132,9 +132,21 @@ impl Engine {
             }
         }
     }
+    fn inventory_for(&self, cfg: &Value) -> Option<&Inventory> {
+        self.inventory.as_ref().filter(|i| i.source == source(cfg))
+    }
 }
 
 impl App {
+    pub(super) fn engine_selection_matches(
+        &self,
+        snapshot: Option<&server::DesktopSnapshot>,
+    ) -> Option<bool> {
+        let running = snapshot?.engine_dir.as_deref()?;
+        let selected = self.engine.inventory_for(&self.cfg)?.selected.as_deref()?;
+        Some(same_dir(running, selected))
+    }
+
     pub(super) fn check_latest(&mut self) {
         if matches!(self.engine.latest, Latest::Checking) {
             return;
@@ -215,11 +227,7 @@ impl App {
         } else {
             format!("Unverified · {}", view.badge())
         };
-        let inventory = self
-            .engine
-            .inventory
-            .as_ref()
-            .filter(|i| i.source == source(&self.cfg));
+        let inventory = self.engine.inventory_for(&self.cfg);
         let selected = inventory.and_then(|i| i.selected.as_deref());
         let next_version = inventory
             .and_then(|i| {
@@ -259,7 +267,7 @@ impl App {
                 }
             }
         });
-        if selected.is_some_and(|path| live_dir.is_some() && !is_live(path)) {
+        if self.engine_selection_matches(snapshot) == Some(false) {
             ui.label(
                 RichText::new("Pending · The running engine has not changed.").color(p.warning),
             );

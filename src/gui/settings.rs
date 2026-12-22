@@ -404,8 +404,8 @@ impl App {
             .owner
             .as_ref()
             .ok_or("External server · Save for later only.")?;
-        if !owner.replay_known(self.active_run.as_ref()) {
-            return Err("The live launch cannot be replayed safely. Save for later.");
+        if !snapshot.replay_known(self.active_run.as_ref()) {
+            return Err(server::DESKTOP_REPLAY_UNAVAILABLE);
         }
         let model = snapshot
             .health
@@ -751,11 +751,17 @@ impl App {
         ui.add_space(8.0);
         ui.separator();
         self.draw_pending(ui);
+        let shares_api = |port: &Value| port.is_null() || port.as_u64() == Some(0);
         for (restart, scope) in [(true, "Restart required"), (false, "No restart needed")] {
             let fields: Vec<_> = changes
                 .iter()
-                .filter(|(key, _)| {
-                    config::SERVER_KEYS.contains(&key.split('.').next().unwrap_or(key)) == restart
+                .filter(|(key, text)| {
+                    let same_binding = *key == "web.port"
+                        && shares_api(&self.cfg["web"]["port"])
+                        && parsed(key, text).is_ok_and(|port| shares_api(&port));
+                    let requires_restart = !same_binding
+                        && config::SERVER_KEYS.contains(&key.split('.').next().unwrap_or(key));
+                    requires_restart == restart
                 })
                 .map(|(key, _)| label(key))
                 .collect();
@@ -911,17 +917,13 @@ impl App {
         if let Some(pack) = view.pending_pack(&self.cfg, self.selected_pack()) {
             pending.push(format!("Pack: {pack}"));
         }
-        if let Some(snapshot) = view.snapshot.filter(|s| s.owner.is_some()) {
-            let engine = config::s(&self.cfg, "engine_dir");
-            if !engine.is_empty()
-                && snapshot
-                    .engine_dir
-                    .as_ref()
-                    .is_some_and(|s| !super::engine::same_dir(s, &engine))
-            {
-                pending.push("Basalt selection changed".into());
-            }
-            for &(key, ref at_launch) in &snapshot.settings {
+        if self.engine_selection_matches(view.snapshot) == Some(false) {
+            pending.push("Basalt selection changed".into());
+        }
+        let managed = view.snapshot.filter(|s| s.owner.is_some());
+        let settings = managed.and_then(|s| s.launch_settings(self.active_run.as_ref()));
+        if let Some(settings) = &settings {
+            for &(key, ref at_launch) in settings {
                 if matches!(
                     key,
                     "model_alias"
@@ -953,6 +955,9 @@ impl App {
                     ui.label(RichText::new(text).weak());
                 }
             });
+        }
+        if managed.is_some() && settings.is_none() {
+            ui.label(RichText::new("Running settings cannot be verified.").weak());
         }
     }
 }

@@ -3,6 +3,9 @@ use super::*;
 use egui::{Event, Modifiers, Pos2, Rect, Vec2};
 use std::fs;
 
+#[cfg(target_os = "linux")]
+mod lifecycle;
+
 fn root(name: &str) -> PathBuf {
     let path = std::env::temp_dir().join(format!("llmem-review-{name}-{}", std::process::id()));
     fs::create_dir(&path).unwrap();
@@ -21,6 +24,7 @@ fn frame(app: &mut App, ctx: &egui::Context, size: Vec2, events: Vec<Event>) -> 
             app.draw_navigation(ctx);
             app.draw_bottom(ctx);
             app.draw_central(ctx);
+            app.draw_selection_prompt(ctx);
         },
     )
 }
@@ -53,6 +57,58 @@ fn labels(out: &egui::FullOutput) -> Vec<(String, Rect)> {
         visit(&shape.shape, shape.clip_rect, &mut result);
     }
     result
+}
+
+#[test]
+fn shared_web_port_draft_is_named_without_requiring_a_restart() {
+    let path = root("shared-web-draft").join("explicit.json");
+    let original =
+        r#"{"host":"127.0.0.1","port":58123,"model_pack":"fixture.basalt","web":{"port":null}}"#;
+    fs::write(&path, original).unwrap();
+    let mut app = App::new(Some(path.clone()));
+    app.tab = Tab::Settings;
+    let mut zero = app.cfg.clone();
+    zero["web"]["port"] = json!(0);
+    assert_eq!(
+        DesktopTarget::from_config(&app.cfg),
+        DesktopTarget::from_config(&zero)
+    );
+    assert_eq!(
+        server::generate_serve_config(&app.cfg).unwrap(),
+        server::generate_serve_config(&zero).unwrap()
+    );
+    app.s_web_port = "0".into();
+    app.s_ctx = "8192".into();
+    let ctx = context();
+    let size = egui::vec2(640.0, 560.0);
+    let _ = frame(&mut app, &ctx, size, vec![]);
+    let drafts = |app: &mut App| {
+        let rendered = labels(&frame(app, &ctx, size, vec![]));
+        let save = rendered
+            .iter()
+            .find(|(s, _)| s == "Save for later")
+            .unwrap()
+            .1;
+        rendered
+            .into_iter()
+            .filter_map(|(s, r)| {
+                (s.starts_with("Draft · ") && r.bottom() < save.top()).then_some(s)
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        drafts(&mut app),
+        [
+            "Draft · Restart required: Max context",
+            "Draft · No restart needed: Web UI port"
+        ]
+    );
+    app.s_web_port = "8125".into();
+    assert_eq!(
+        drafts(&mut app),
+        ["Draft · Restart required: Web UI port, Max context"]
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
 }
 
 #[test]
@@ -196,6 +252,51 @@ fn settings_can_save_explicit_web_zero_as_shared() {
     let exact: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     assert_eq!(exact, json!({"port":8123,"web":{"port":0,"future":true}}));
     assert!(DesktopTarget::from_config(&exact).web.is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn engine_inventory_requires_current_resolved_selection_even_after_an_aba_edit() {
+    let root = root("engine-identity");
+    let engine = root.join("engine");
+    let other = root.join("other");
+    let link = root.join("selected");
+    for dir in [&engine, &other] {
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        fs::write(sys::engine_binary(dir), b"not an executable").unwrap();
+    }
+    std::os::unix::fs::symlink(&engine, &link).unwrap();
+    let cfg = json!({"engine_dir":link});
+    let path = root.join("explicit.json");
+    fs::write(&path, cfg.to_string()).unwrap();
+    let mut app = App::new(Some(path));
+    // Drive the existing worker reply seam without its scheduling race.
+    (app.tx, app.rx) = channel();
+    let snapshot = server::DesktopSnapshot {
+        engine_dir: Some(engine.canonicalize().unwrap().to_str().unwrap().into()),
+        ..Default::default()
+    };
+    let old = app.inventory_revision;
+    let old_scan = engine::scan(&app.cfg);
+    app.engine.inventory = Some(engine::scan(&app.cfg));
+    assert_eq!(app.engine_selection_matches(Some(&snapshot)), Some(true));
+
+    app.saved(json!({"engine_dir":other}), &[]);
+    assert_eq!(app.engine_selection_matches(Some(&snapshot)), None);
+    app.engine.inventory = Some(engine::scan(&app.cfg));
+    assert_eq!(app.engine_selection_matches(Some(&snapshot)), Some(false));
+    app.saved(cfg, &[]);
+    app.tx.send(Msg::Versions(old, old_scan)).unwrap();
+    app.drain();
+    assert_eq!(app.engine_selection_matches(Some(&snapshot)), None);
+    app.tx
+        .send(Msg::Versions(
+            app.inventory_revision,
+            engine::scan(&app.cfg),
+        ))
+        .unwrap();
+    app.drain();
+    assert_eq!(app.engine_selection_matches(Some(&snapshot)), Some(true));
 }
 
 #[cfg(unix)]

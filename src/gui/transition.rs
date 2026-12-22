@@ -88,12 +88,15 @@ impl App {
         };
         let selection = &prompt.value;
         let view = self.live.view(Instant::now());
-        let can_restart = selection.owner.as_ref().is_some_and(|owner| {
+        let unchanged = selection.owner.as_ref().is_some_and(|owner| {
             view.phase == Phase::Ready
                 && view.model() == selection.live_model
                 && view.snapshot.and_then(|s| s.owner.as_ref()) == Some(owner)
-                && owner.replay_known(self.active_run.as_ref())
         });
+        let can_restart = unchanged
+            && view
+                .snapshot
+                .is_some_and(|s| s.replay_known(self.active_run.as_ref()));
         let choice = dialog::confirm(
             ctx,
             "Use this selection?",
@@ -111,6 +114,8 @@ impl App {
                         "{} is managed outside LLMEM. Only a next-start selection is available.",
                         selection.live_model
                     ));
+                } else if unchanged {
+                    ui.label(server::DESKTOP_REPLAY_UNAVAILABLE);
                 } else {
                     ui.label("The live launch cannot be safely replayed right now. Use this selection on the next start instead.");
                 }
@@ -272,7 +277,7 @@ impl App {
                 ),
                 _ => None,
             }
-        } else if view.snapshot.is_some_and(|s| s.can_start) {
+        } else if view.snapshot.is_some_and(|s| s.watch_exited || s.can_start) {
             Some("The new Basalt process exited before it was ready.".into())
         } else {
             None

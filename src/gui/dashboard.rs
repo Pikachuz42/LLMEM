@@ -103,13 +103,8 @@ impl App {
                 let saved_target = DesktopTarget::from_config(&self.cfg);
                 let pack = view.pending_pack(&self.cfg, self.selected_pack());
                 let pending_api = *view.target != saved_target;
-                let engine = super::config::s(&self.cfg, "engine_dir");
-                let engine_pending =
-                    snapshot
-                        .and_then(|s| s.engine_dir.as_deref())
-                        .is_some_and(|path| {
-                            !engine.is_empty() && !super::engine::same_dir(path, &engine)
-                        });
+                let engine_matches = self.engine_selection_matches(snapshot);
+                let engine_pending = engine_matches == Some(false);
                 if pack.is_some() || pending_api || engine_pending {
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
@@ -137,16 +132,16 @@ impl App {
                 }
 
                 ui.add_space(12.0);
+                let replay_known =
+                    snapshot.is_some_and(|s| s.replay_known(self.active_run.as_ref()));
                 let restart_ready = view.phase == Phase::Ready
                     && !pending_api
-                    && !engine_pending
+                    && engine_matches == Some(true)
                     && super::library::same_pack(
                         snapshot.and_then(|s| s.launch_pack.as_deref()),
                         self.selected_pack().flatten(),
                     )
-                    && snapshot
-                        .and_then(|s| s.owner.as_ref())
-                        .is_some_and(|owner| owner.replay_known(self.active_run.as_ref()));
+                    && replay_known;
                 ui.horizontal_wrapped(|ui| {
                     let enabled = self.busy.is_none();
                     if let Some(web) = snapshot.and_then(|s| s.web.as_ref()) {
@@ -206,6 +201,13 @@ impl App {
                     ui.label(
                         RichText::new("Managed outside LLMEM. Process controls are unavailable.")
                             .color(p.muted),
+                    );
+                } else if view.phase == Phase::Ready
+                    && snapshot.is_some_and(|s| s.owner.is_some())
+                    && !replay_known
+                {
+                    ui.label(
+                        RichText::new(super::server::DESKTOP_REPLAY_UNAVAILABLE).color(p.muted),
                     );
                 } else if snapshot.is_some_and(|s| s.owner.is_some())
                     && (pending_api || pack.is_some() || engine_pending)

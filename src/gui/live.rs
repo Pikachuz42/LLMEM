@@ -1,6 +1,6 @@
 //! The dashboard projects one bounded observation, independent of the saved form.
 use super::{config, server, Duration, Instant, Value};
-use server::{DesktopPhase as Phase, DesktopSnapshot, DesktopTarget};
+use server::{DesktopPhase as Phase, DesktopRun, DesktopSnapshot, DesktopTarget};
 use std::net::SocketAddr;
 
 pub(super) const MAX_AGE: Duration = Duration::from_secs(5);
@@ -9,6 +9,7 @@ pub(super) const MAX_AGE: Duration = Duration::from_secs(5);
 pub(super) struct Watch {
     generation: u64,
     pub selected: DesktopTarget,
+    pub launch: Option<super::sys::ProcessIdentity>,
 }
 
 pub(super) struct Observation {
@@ -30,6 +31,7 @@ impl Live {
             watch: Watch {
                 generation: 0,
                 selected: DesktopTarget::from_config(cfg),
+                launch: None,
             },
             last: None,
             loading_since: None,
@@ -40,8 +42,9 @@ impl Live {
         self.watch.clone()
     }
 
-    pub fn follow_launch(&mut self, target: &DesktopTarget) {
-        self.watch.selected = target.clone();
+    pub fn follow_launch(&mut self, run: &DesktopRun) {
+        self.watch.selected = run.target().clone();
+        self.watch.launch = Some(run.identity().clone());
         self.invalidate();
     }
 
@@ -51,7 +54,7 @@ impl Live {
         self.loading_since = None;
     }
 
-    pub fn accept(&mut self, reply: Observation, now: Instant) {
+    pub fn accept(&mut self, reply: Observation, now: Instant) -> bool {
         if reply.watch != self.watch
             || reply.sampled > now
             || now - reply.sampled >= MAX_AGE
@@ -60,7 +63,7 @@ impl Live {
                 .as_ref()
                 .is_some_and(|last| last.sampled >= reply.sampled)
         {
-            return;
+            return false;
         }
         if matches!(reply.snapshot.phase, Phase::Starting | Phase::Loading) {
             if self
@@ -74,13 +77,22 @@ impl Live {
         } else {
             self.loading_since = None;
         }
-        // Retain the observed address even if its launch record later disappears. Only
-        // an idle observation can unpin it in favor of the next-start configuration.
-        if reply.target != self.watch.selected {
+        let launch = if reply.snapshot.watch_exited {
+            None
+        } else {
+            reply
+                .snapshot
+                .watched_launch
+                .clone()
+                .or_else(|| self.watch.launch.clone())
+        };
+        if reply.target != self.watch.selected || launch != self.watch.launch {
             self.watch.selected = reply.target.clone();
+            self.watch.launch = launch;
             self.watch.generation += 1;
         }
         self.last = Some(reply);
+        true
     }
 
     /// External endpoints also stay pinned while occupied or unresolved. A setting is
@@ -88,11 +100,11 @@ impl Live {
     pub fn retarget_if_idle(&mut self, cfg: &Value, now: Instant) -> bool {
         let selected = DesktopTarget::from_config(cfg);
         let view = self.view(now);
-        // A retained, exited launch is still evidence about the old target. It can be
-        // superseded by an explicit Start, not by bouncing the poll between two ports.
         if selected != self.watch.selected
-            && view.phase == Phase::Stopped
-            && view.snapshot.is_some_and(|s| s.can_start)
+            && self.watch.launch.is_none()
+            && view
+                .snapshot
+                .is_some_and(|s| s.watch_exited || (view.phase == Phase::Stopped && s.can_start))
         {
             self.watch.selected = selected;
             self.invalidate();
