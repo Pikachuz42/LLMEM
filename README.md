@@ -37,7 +37,7 @@ Windows: unzip anywhere, put the folder on `PATH`, double-click `basalt-manager.
 Linux: extract, `install -m 755 bman basalt-manager ~/.local/bin/`. The Linux binaries are built on Ubuntu 26.04
 (glibc 2.43) — on older distros build from source (see below).
 
-## Desktop app (Basalt Manager)
+## Desktop app (LLMEM)
 
 ```sh
 cargo build --release
@@ -45,19 +45,27 @@ cargo build --release
 bman ui                                 # or launch it from the CLI binary
 ```
 
-![Basalt Manager dashboard](docs/screenshot-dashboard.png)
+![LLMEM dashboard with a model ready](docs/screenshot-dashboard.png)
 
-A dark-themed window (Windows / Linux — WSL2 works via WSLg) with five pages:
+A resizable window (Windows / Linux — WSL2 works via WSLg), usable down to 480×420, dark by default with Light and System themes. Five pages:
 
-* **Dashboard** — Start / Stop / Restart server buttons, Open web UI, process + model + context, API / Web UI / LAN endpoints (copy/open), GPU load + VRAM bar. Live status refreshes every 2 s.
-* **Engine** — *Check latest release* (GitHub), *Install latest* or type a tag and *Install*, list of installed engine folders with **Use** to switch (restarts a running server). Installs download with a progress bar, verify sha256, extract, run `uv sync` + `doctor`.
-* **Models** — installed `.basalt` packs with size, **Use**, **Remove** (active pack protected); *Fetch catalog* queries Hugging Face for `hf_author` (searchable) and lists every repo/file with a **Download** button. Downloads stream with a progress bar and are verified against the published LFS sha256; an already-present file with the right size is verified, not re-downloaded.
-* **Settings** — API port/listen address, web UI port/address + auto-open browser, model alias, max context / KV / ple-io, engines/engine/models directory and active pack. *Save* or *Save & restart server*.
-* **Logs** — live tail of the server log.
+* **Dashboard** — the loaded model and its state, the local API address with **Copy API**, *Open web UI*, *Restart* and *Stop* (or *Start server*), GPU VRAM / load / temperature / power, and network addresses under server details. Live status refreshes every 2 s.
+* **Engine** — running and next-start versions, installed engine folders with **Use…** to switch, *Check latest* (GitHub) and install it or a typed tag. Installing does not restart the server. Installs verify sha256, extract, run `uv sync` + `doctor`.
+* **Models** — *Installed* packs with format and size, **Use** and **Remove…** (the running and next-start packs are protected). *Discover* loads the Hugging Face catalog of `hf_author` (searchable); **Review…** a file to download it. Downloads are verified against the published LFS sha256; an already-present file with the right size is verified, not re-downloaded.
+* **Settings** — theme, API port/listen address, web UI port/address + auto-open browser, model alias, max context / KV / ple-io, engine, models and pack paths. *Save for later*, *Apply with restart* or *Reload from disk*.
+* **Logs** — live server log with search and pause.
 
-Long operations run on worker threads with progress and a job log in the bottom bar, so the window never blocks. The GUI reads/writes exactly the same config and state files as the CLI, so `bman` and the app can be used interchangeably. First launch with no config file shows a small setup form (directories + port).
+Long operations run on worker threads, so the window never blocks; model downloads show progress in a strip at the bottom. The GUI reads/writes exactly the same config and state files as the CLI, so `bman` and the app can be used interchangeably. First launch with no config file shows a setup form.
 
-![Basalt Manager model packs](docs/screenshot-models.png)
+| Installed packs | Model catalog |
+| --- | --- |
+| ![Installed model packs](docs/screenshot-installed.png) | ![Model catalog](docs/screenshot-models.png) |
+
+| Settings | Narrow window, light theme |
+| --- | --- |
+| ![Settings page](docs/screenshot-settings.png) | ![Narrow window in the light theme](docs/screenshot-narrow.png) |
+
+Screenshots are from a source build with sample data: the engine, GPU readings and catalog entries are made up. The v1.0.0 release downloads still have the previous interface.
 
 ## Build from source
 
@@ -254,10 +262,10 @@ Tokens: `GITHUB_TOKEN` (optional, higher GitHub API rate limits / private repos)
 
 ## Development
 
-The [LLMEM desktop redesign brief](docs/superpowers/specs/2026-12-21-llmem-desktop-ui-design.md) describes the proposed UI, not the released binaries.
+The [LLMEM desktop redesign brief](docs/superpowers/specs/2026-12-21-llmem-desktop-ui-design.md) describes the desktop UI; release binaries up to v1.0.0 predate it.
 
 ```sh
-cargo test            # 36 unit tests + 4 CLI integration tests, Windows and Linux
+cargo test            # unit and CLI integration tests, Windows and Linux
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```

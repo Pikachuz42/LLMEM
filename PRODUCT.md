@@ -31,4 +31,4 @@ The desktop app and `bman` share configuration. Preserve the CLI, executable nam
 
 ## Evidence on Hand
 
-The original [dashboard](docs/screenshot-dashboard.png) and [model browser](docs/screenshot-models.png) illustrate the previous UI, not the redesigned product. See `src/gui.rs` for desktop actions and `src/server.rs` for the distinction between health and process state.
+The [dashboard](docs/screenshot-dashboard.png) and [model browser](docs/screenshot-models.png) screenshots show the redesigned UI with sample data. See `src/gui.rs` for desktop actions and `src/server.rs` for the distinction between health and process state.
