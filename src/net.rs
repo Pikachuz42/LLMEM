@@ -49,9 +49,26 @@ pub fn open_download(
     url: &str,
     headers: &[(String, String)],
 ) -> Result<(Option<u64>, Box<dyn Read + Send + Sync>), String> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(30))
-        .build();
+    download_request(url, headers, false)
+}
+
+pub(crate) fn open_desktop_download(
+    url: &str,
+    headers: &[(String, String)],
+) -> Result<(Option<u64>, Box<dyn Read + Send + Sync>), String> {
+    download_request(url, headers, true)
+}
+
+fn download_request(
+    url: &str,
+    headers: &[(String, String)],
+    desktop: bool,
+) -> Result<(Option<u64>, Box<dyn Read + Send + Sync>), String> {
+    let mut agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(30));
+    if desktop {
+        agent = agent.timeout_read(Duration::from_secs(30));
+    }
+    let agent = agent.build();
     let mut req = agent.get(url).set("User-Agent", &user_agent());
     for (k, v) in headers {
         req = req.set(k, v);
@@ -134,7 +151,11 @@ pub fn file_name(path: &Path) -> String {
 
 /// Lowercase hex SHA-256 of a file.
 pub fn sha256_file(path: &Path) -> Result<String, String> {
-    let mut f = File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let f = File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    sha256_reader(f)
+}
+
+pub(crate) fn sha256_reader(mut f: impl Read) -> Result<String, String> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1024 * 1024];
     loop {

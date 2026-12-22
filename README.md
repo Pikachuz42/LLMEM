@@ -254,6 +254,8 @@ Tokens: `GITHUB_TOKEN` (optional, higher GitHub API rate limits / private repos)
 
 ## Development
 
+The [LLMEM desktop redesign brief](docs/superpowers/specs/2026-12-21-llmem-desktop-ui-design.md) describes the proposed UI, not the released binaries.
+
 ```sh
 cargo test            # 36 unit tests + 4 CLI integration tests, Windows and Linux
 cargo clippy --all-targets -- -D warnings

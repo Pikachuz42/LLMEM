@@ -392,9 +392,408 @@ pub fn install_pack<L: FnMut(&str), P: FnMut(u64, u64)>(
     Ok(dest)
 }
 
+/// The desktop reviews the exact destination and refuses to replace any file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DownloadMode {
+    VerifyExisting,
+    Download,
+    Blocked(String),
+}
+
+pub(crate) struct PackDestination {
+    pub path: PathBuf,
+    pub free: Option<u64>,
+    pub mode: DownloadMode,
+    existing: Option<FileStamp>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PackInstall {
+    Verified { bytes: u64, existing: bool },
+    NoChecksum { bytes: u64, existing: bool },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PackInstallError {
+    Blocked(String),
+    ChecksumMismatch,
+    Failed(String),
+}
+
+pub(crate) enum PackProgress {
+    Bytes(u64, u64),
+    Verifying(u64),
+}
+
+fn pack_filename(name: &str) -> bool {
+    !name.contains(['/', '\\', ':'])
+        && !name.chars().any(char::is_control)
+        && name.to_ascii_lowercase().ends_with(".basalt")
+        && Path::new(name).file_name().and_then(|n| n.to_str()) == Some(name)
+}
+
+fn plain_file(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return false; // FILE_ATTRIBUTE_REPARSE_POINT
+        }
+    }
+    meta.is_file()
+}
+
+pub(crate) fn available_space(path: &Path) -> Option<u64> {
+    fs2::available_space(path).ok()
+}
+
+pub(crate) fn pack_destination(
+    dir: &Path,
+    file: &HfFile,
+    space: impl FnOnce(&Path) -> Option<u64>,
+) -> Result<PackDestination, String> {
+    use std::io::ErrorKind;
+    if !pack_filename(&file.name) || dir.as_os_str().is_empty() {
+        return Err("A valid pack filename and models directory are required.".into());
+    }
+    // Resolve the nearest existing filesystem, including when the directory has not
+    // been created yet. Do not fall back from a permission or symlink error.
+    let absolute = std::path::absolute(dir).map_err(|e| e.to_string())?;
+    let (base, root) = absolute
+        .ancestors()
+        .find_map(|ancestor| match std::fs::canonicalize(ancestor) {
+            Ok(real) if real.is_dir() => Some(Ok((
+                real.clone(),
+                real.join(absolute.strip_prefix(ancestor).unwrap()),
+            ))),
+            Ok(_) => Some(Err("The destination is not a directory.".to_owned())),
+            Err(e)
+                if e.kind() == ErrorKind::NotFound
+                    && std::fs::symlink_metadata(ancestor)
+                        .is_err_and(|e| e.kind() == ErrorKind::NotFound) =>
+            {
+                None
+            }
+            Err(e) => Some(Err(format!("Cannot locate the destination: {e}"))),
+        })
+        .ok_or("Cannot locate the destination filesystem.")??;
+    let free = space(&base);
+    let path = root.join(&file.name);
+    let mut existing = None;
+    let mode = match std::fs::symlink_metadata(&path) {
+        Ok(meta) if plain_file(&meta) && file.size == Some(meta.len()) => match open_pack(&path) {
+            Ok((_, stamp)) if file.size == Some(stamp.bytes) => {
+                existing = Some(stamp);
+                DownloadMode::VerifyExisting
+            }
+            _ => DownloadMode::Blocked("Cannot identify the existing file safely.".into()),
+        },
+        Ok(_) => DownloadMode::Blocked(
+            "A different or unsafe file already exists here. It will not be replaced.".into(),
+        ),
+        Err(e) if e.kind() == ErrorKind::NotFound => match (file.size, free) {
+            (Some(needed), Some(free)) if needed > free => {
+                DownloadMode::Blocked("Not enough free space for this file.".into())
+            }
+            (Some(_), Some(_)) => DownloadMode::Download,
+            (None, _) => DownloadMode::Blocked("The catalog did not report the file size.".into()),
+            (_, None) => DownloadMode::Blocked("Free space could not be measured.".into()),
+        },
+        Err(e) => DownloadMode::Blocked(format!("Cannot check the destination file: {e}")),
+    };
+    Ok(PackDestination {
+        path,
+        free,
+        mode,
+        existing,
+    })
+}
+
+pub(crate) fn desktop_install_pack(
+    dir: &Path,
+    file: &HfFile,
+    review: &PackDestination,
+    source: (&str, &[(String, String)]),
+    space: impl Fn(&Path) -> Option<u64>,
+    mut progress: impl FnMut(PackProgress),
+) -> Result<PackInstall, PackInstallError> {
+    use std::io::{ErrorKind, Write};
+    use PackInstallError::{Blocked, ChecksumMismatch, Failed};
+
+    let check = || {
+        let now = pack_destination(dir, file, &space).map_err(Blocked)?;
+        if let DownloadMode::Blocked(reason) = now.mode {
+            return Err(Blocked(reason));
+        }
+        if now.path != review.path || now.mode != review.mode || now.existing != review.existing {
+            return Err(Blocked("The destination changed. Review it again.".into()));
+        }
+        Ok(now.path)
+    };
+    let dest = check()?;
+    let bytes = file
+        .size
+        .ok_or_else(|| Blocked("The file size is unknown.".into()))?;
+    let existing = review.mode == DownloadMode::VerifyExisting;
+    let verify = |input: &mut std::fs::File| -> Result<PackInstall, PackInstallError> {
+        if let Some(expected) = &file.sha256 {
+            let digest = net::sha256_reader(input).map_err(Failed)?;
+            if !digest.eq_ignore_ascii_case(expected) {
+                return Err(ChecksumMismatch);
+            }
+            Ok(PackInstall::Verified { bytes, existing })
+        } else {
+            Ok(PackInstall::NoChecksum { bytes, existing })
+        }
+    };
+    if existing {
+        let (mut input, stamp) = open_pack(&dest).map_err(Blocked)?;
+        if Some(&stamp) != review.existing.as_ref() {
+            return Err(Blocked(
+                "The existing file changed. Review it again.".into(),
+            ));
+        }
+        progress(PackProgress::Verifying(bytes));
+        let result = verify(&mut input)?;
+        check()?;
+        return Ok(result);
+    }
+    let root = dest
+        .parent()
+        .ok_or_else(|| Blocked("Missing destination directory.".into()))?;
+    std::fs::create_dir_all(dir).map_err(|e| Failed(e.to_string()))?;
+    check()?; // Measure again on the actual filesystem before making the request.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let stage = root.join(format!(".llmem-{}-{nanos}.part", std::process::id()));
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .read(true)
+        .create_new(true)
+        .open(&stage)
+        .map_err(|e| Failed(format!("Cannot stage the download: {e}")))?;
+    let result = (|| {
+        use std::io::{Seek, SeekFrom};
+        let (reported, mut reader) =
+            net::open_desktop_download(source.0, source.1).map_err(Failed)?;
+        let bad_size = || {
+            Failed(format!(
+                "The download did not match the catalog size ({bytes} bytes)."
+            ))
+        };
+        if reported.is_some_and(|n| n != bytes) {
+            return Err(bad_size());
+        }
+        let mut buffer = vec![0; 256 * 1024];
+        let mut received = 0;
+        loop {
+            let n = reader
+                .read(&mut buffer)
+                .map_err(|e| Failed(e.to_string()))?;
+            if n == 0 {
+                break;
+            }
+            received += n as u64;
+            if received > bytes {
+                return Err(bad_size());
+            }
+            out.write_all(&buffer[..n])
+                .map_err(|e| Failed(e.to_string()))?;
+            progress(PackProgress::Bytes(received, bytes));
+        }
+        if received != bytes {
+            return Err(bad_size());
+        }
+        progress(PackProgress::Verifying(bytes));
+        out.seek(SeekFrom::Start(0))
+            .map_err(|e| Failed(e.to_string()))?;
+        let outcome = verify(&mut out)?;
+        if std::fs::canonicalize(dir).ok().as_deref() != Some(root) {
+            return Err(Blocked(
+                "The models directory changed during the download.".into(),
+            ));
+        }
+        // Publish atomically without clobbering an existing name. Filesystems that
+        // cannot link within the destination fail closed rather than using rename-over.
+        std::fs::hard_link(&stage, &dest).map_err(|e| {
+            if e.kind() == ErrorKind::AlreadyExists {
+                Blocked("A file appeared at the destination; it was not changed.".into())
+            } else {
+                Failed(format!("Could not publish the downloaded file: {e}"))
+            }
+        })?;
+        Ok(outcome)
+    })();
+    drop(out);
+    let _ = std::fs::remove_file(stage);
+    result
+}
+
+pub(crate) fn desktop_pack_headers() -> Vec<(String, String)> {
+    hf_headers(None)
+}
+
 fn shown(p: &Path) -> String {
     let s = p.display().to_string();
     s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct Removal {
+    pub path: PathBuf,
+    pub name: String,
+    pub bytes: u64,
+    stamp: FileStamp,
+}
+
+pub(crate) fn review_removal(
+    cfg: &Value,
+    path: &Path,
+    live: Option<&Path>,
+) -> Result<Removal, String> {
+    let root = config::s(cfg, "models_dir");
+    let bad_path =
+        || "Refusing a link, unsafe path or file outside the models directory.".to_owned();
+    let absolute = std::path::absolute(path).map_err(|_| bad_path())?;
+    let name = absolute
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| pack_filename(n))
+        .ok_or_else(bad_path)?;
+    let canonical = absolute
+        .canonicalize()
+        .map_err(|e| format!("Cannot locate the pack: {e}"))?;
+    let root = Path::new(&root).canonicalize().map_err(|_| bad_path())?;
+    if canonical.parent() != Some(root.as_path()) {
+        return Err(bad_path());
+    }
+    // Directory aliases are fine. As for install, check the original leaf
+    // without following links, not its spelling against the canonical path.
+    let (_, stamp) = open_pack(&absolute)?;
+    if let Ok(queued) = config::model_path(cfg) {
+        if norm(&queued) == norm(&canonical) {
+            return Err("This pack is selected for next start.".into());
+        }
+    }
+    if let Some(live) = live {
+        let resolved = live
+            .canonicalize()
+            .map_err(|_| "The live pack could not be resolved. No file was removed.")?;
+        if !std::fs::symlink_metadata(live).is_ok_and(|m| plain_file(&m)) {
+            return Err("The live pack could not be resolved safely. No file was removed.".into());
+        }
+        if norm(&resolved) == norm(&canonical) {
+            return Err("This pack is in use by Basalt.".into());
+        }
+    }
+    Ok(Removal {
+        name: name.to_owned(),
+        bytes: stamp.bytes,
+        path: absolute,
+        stamp,
+    })
+}
+
+#[derive(PartialEq, Eq)]
+struct FileStamp {
+    bytes: u64,
+    identity: [u64; 4],
+    modified: std::time::SystemTime,
+}
+
+fn open_pack(path: &Path) -> Result<(std::fs::File, FileStamp), String> {
+    let error = |e: std::io::Error| format!("Cannot identify the pack: {e}");
+    if !plain_file(&std::fs::symlink_metadata(path).map_err(error)?) {
+        return Err("Refusing a link or non-regular pack.".into());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(0o400000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = options.open(path).map_err(error)?;
+    let meta = file.metadata().map_err(error)?;
+    if !plain_file(&meta) {
+        return Err("Refusing a link or non-regular pack.".into());
+    }
+    let stamp = FileStamp {
+        bytes: meta.len(),
+        identity: file_identity(&file, &meta)?,
+        modified: meta.modified().map_err(error)?,
+    };
+    Ok((file, stamp))
+}
+
+#[cfg(unix)]
+fn file_identity(_: &std::fs::File, meta: &std::fs::Metadata) -> Result<[u64; 4], String> {
+    use std::os::unix::fs::MetadataExt;
+    if meta.nlink() != 1 {
+        return Err("Refusing a hard-linked pack.".into());
+    }
+    Ok([
+        meta.dev(),
+        meta.ino(),
+        meta.ctime() as u64,
+        meta.ctime_nsec() as u64,
+    ])
+}
+
+#[cfg(windows)]
+fn file_identity(file: &std::fs::File, _: &std::fs::Metadata) -> Result<[u64; 4], String> {
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(file: *mut std::ffi::c_void, info: *mut u32) -> i32;
+    }
+    // BY_HANDLE_FILE_INFORMATION consists of 13 DWORDs, including three FILETIMEs.
+    let mut info = [0u32; 13];
+    // SAFETY: `file` owns a valid handle, and `info` is writable storage for the ABI structure.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+        return Err(format!(
+            "Cannot identify the pack: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    if info[0] & 0x410 != 0 || info[10] != 1 {
+        return Err("Refusing a linked or non-regular pack.".into());
+    }
+    let pair = |hi: usize, lo: usize| (u64::from(info[hi]) << 32) | u64::from(info[lo]);
+    Ok([u64::from(info[7]), pair(11, 12), pair(2, 1), pair(6, 5)])
+}
+
+pub(crate) fn remove_reviewed(
+    cfg: &Value,
+    review: &Removal,
+    live: Option<&Path>,
+) -> Result<(), String> {
+    let path = review
+        .path
+        .to_str()
+        .ok_or("The pack path is not valid text.")?;
+    remove_pack_checked(
+        cfg,
+        path,
+        true,
+        false,
+        |_| {},
+        |target| {
+            let current = review_removal(cfg, &review.path, live)?;
+            if current != *review || review.path.canonicalize().ok().as_deref() != Some(target) {
+                return Err("The pack changed since confirmation. No file was removed.".into());
+            }
+            Ok(())
+        },
+    )?;
+    Ok(())
 }
 
 /// Delete a pack from models_dir. Refuses the active pack unless `force` is set.
@@ -403,7 +802,18 @@ pub fn remove_pack<L: FnMut(&str)>(
     name: &str,
     assume_yes: bool,
     force: bool,
-    mut log: L,
+    log: L,
+) -> Result<i32, String> {
+    remove_pack_checked(cfg, name, assume_yes, force, log, |_| Ok(()))
+}
+
+fn remove_pack_checked(
+    cfg: &Value,
+    name: &str,
+    assume_yes: bool,
+    force: bool,
+    mut log: impl FnMut(&str),
+    before_unlink: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<i32, String> {
     let root = std::fs::canonicalize(config::s(cfg, "models_dir")).map_err(|_| {
         format!(
@@ -466,6 +876,7 @@ pub fn remove_pack<L: FnMut(&str)>(
             return Ok(1);
         }
     }
+    before_unlink(&target)?;
     std::fs::remove_file(&target)
         .map_err(|e| format!("could not remove {}: {e}", shown(&target)))?;
     log(&format!("removed {} (freed {size})", shown(&target)));
@@ -566,6 +977,95 @@ mod tests {
     }
 
     #[test]
+    fn desktop_space_unknown_is_not_a_pass() {
+        let root = temp_dir("desktop-space");
+        let mut file = HfFile {
+            name: "test.basalt".into(),
+            size: Some(3),
+            sha256: None,
+        };
+        let review = pack_destination(&root, &file, |_| Some(8)).unwrap();
+        assert!(
+            matches!(
+                pack_destination(&root, &file, |_| None).unwrap().mode,
+                DownloadMode::Blocked(_)
+            ),
+            "unknown space must not pass preflight"
+        );
+        let not_a_url = ("must not make a request", &[][..]);
+        assert!(
+            matches!(desktop_install_pack(&root, &file, &review, not_a_url, |_| Some(2), |_| panic!("no transfer")), Err(PackInstallError::Blocked(e)) if e.contains("Not enough"))
+        );
+        assert!(!review.path.exists());
+        std::fs::write(&review.path, b"abc").unwrap();
+        file.sha256 = Some(net::sha256_file(&review.path).unwrap());
+        let existing = pack_destination(&root, &file, |_| Some(0)).unwrap();
+        assert_eq!(existing.mode, DownloadMode::VerifyExisting);
+        assert_eq!(
+            desktop_install_pack(&root, &file, &existing, not_a_url, |_| Some(0), |_| {}),
+            Ok(PackInstall::Verified {
+                bytes: 3,
+                existing: true
+            })
+        );
+        file.sha256 = Some("0".repeat(64));
+        assert_eq!(
+            desktop_install_pack(&root, &file, &existing, not_a_url, |_| Some(0), |_| {}),
+            Err(PackInstallError::ChecksumMismatch)
+        );
+        assert_eq!(std::fs::read(&review.path).unwrap(), b"abc");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn desktop_mismatched_transfer_is_not_published() {
+        use std::io::Read;
+        let root = temp_dir("desktop-mismatch");
+        let dest = root.join("test.basalt");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        let fixture = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 1024];
+            assert!(stream.read(&mut request).unwrap() > 0);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad")
+                .unwrap();
+        });
+        let mut file = HfFile {
+            name: "test.basalt".into(),
+            size: Some(3),
+            sha256: Some("0".repeat(64)),
+        };
+        let review = pack_destination(&root, &file, |_| Some(8)).unwrap();
+        let outcome = desktop_install_pack(&root, &file, &review, (&url, &[]), |_| Some(8), |_| {});
+        fixture.join().unwrap();
+        assert!(
+            outcome == Err(PackInstallError::ChecksumMismatch) && !dest.exists(),
+            "mismatch must not leave an installed pack"
+        );
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        std::fs::write(&dest, b"abc").unwrap();
+        file.sha256 = None;
+        let review = pack_destination(&root, &file, |_| Some(0)).unwrap();
+        assert_eq!(
+            desktop_install_pack(
+                &root,
+                &file,
+                &review,
+                ("not a URL", &[]),
+                |_| Some(0),
+                |_| {}
+            ),
+            Ok(PackInstall::NoChecksum {
+                bytes: 3,
+                existing: true
+            })
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn installed_and_remove_rules() {
         let tmp = temp_dir("packs");
         let models_dir = tmp.join("models");
@@ -603,6 +1103,174 @@ mod tests {
         );
         assert!(!active.exists());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn desktop_verification_refuses_an_existing_pack_replaced_since_review() {
+        let root = temp_dir("desktop-verify-replaced");
+        let name = "existing.basalt";
+        let dest = root.join(name);
+        std::fs::write(&dest, b"same").unwrap();
+        let file = HfFile {
+            name: name.into(),
+            size: Some(4),
+            sha256: Some(net::sha256_file(&dest).unwrap()),
+        };
+        let review = pack_destination(&root, &file, |_| Some(0)).unwrap();
+        std::fs::rename(&dest, root.join("original")).unwrap();
+        std::fs::write(&dest, b"same").unwrap();
+        assert!(
+            matches!(
+                desktop_install_pack(&root, &file, &review, ("", &[]), |_| Some(0), |_| {}),
+                Err(PackInstallError::Blocked(_))
+            ),
+            "an equal-size replacement is not the reviewed candidate"
+        );
+        assert_eq!(std::fs::read(&dest).unwrap(), b"same");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn desktop_remove_does_not_delete_a_replacement_of_equal_size() {
+        let root = temp_dir("desktop-remove-changed");
+        let path = root.join("candidate.basalt");
+        let cfg = json!({"models_dir":root});
+        std::fs::write(&path, b"a").unwrap();
+        let review = review_removal(&cfg, &path, None).unwrap();
+        let unchanged_size = std::fs::metadata(&path).unwrap().len();
+        std::fs::rename(&path, root.join("original")).unwrap();
+        std::fs::write(&path, b"b").unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), unchanged_size);
+        assert!(
+            remove_reviewed(&cfg, &review, None).is_err(),
+            "a replaced file must not be removed"
+        );
+        assert_eq!(std::fs::read(path).unwrap(), b"b");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn desktop_remove_rechecks_live_and_queued_and_refuses_links() {
+        let root = temp_dir("desktop-remove-protected");
+        let a = root.join("alpha.basalt");
+        let b = root.join("beta.basalt");
+        let c = root.join("inactive.basalt");
+        for file in [&a, &b, &c] {
+            std::fs::write(file, b"x").unwrap();
+        }
+        let cfg = json!({"models_dir":root});
+        let ar = review_removal(&cfg, &a, None).unwrap();
+        let br = review_removal(&cfg, &b, None).unwrap();
+        let cr = review_removal(&cfg, &c, None).unwrap();
+        let queued = json!({"models_dir":root,"model_pack":"beta.basalt"});
+        assert!(remove_reviewed(&queued, &ar, Some(&a)).is_err());
+        assert!(remove_reviewed(&queued, &br, Some(&a)).is_err());
+        assert!(remove_reviewed(&queued, &cr, Some(&root.join("missing.basalt"))).is_err());
+        assert!(a.exists() && b.exists() && c.exists());
+        #[cfg(unix)]
+        {
+            let link = root.join("link.basalt");
+            std::os::unix::fs::symlink(&a, &link).unwrap();
+            assert!(review_removal(&cfg, &link, None).is_err());
+            let link = root.join("hard.basalt");
+            std::fs::hard_link(&a, &link).unwrap();
+            assert!(review_removal(&cfg, &link, None).is_err());
+            std::fs::remove_file(link).unwrap();
+        }
+        remove_reviewed(&queued, &cr, Some(&a)).unwrap();
+        assert!(a.exists() && b.exists() && !c.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn desktop_remove_allows_directory_aliases_without_unlocking_packs() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let root = temp_dir("desktop-remove-alias");
+        let models = root.join("models");
+        let configured = root.join("configured");
+        let reviewed = root.join("reviewed");
+        fs::create_dir(&models).unwrap();
+        symlink(&models, &configured).unwrap();
+        symlink(&models, &reviewed).unwrap();
+        let pack = models.join("fixture.basalt");
+        let path = reviewed.join("fixture.basalt");
+        fs::write(&pack, b"synthetic pack").unwrap();
+        let cfg = json!({"models_dir":configured});
+        let review = review_removal(&cfg, &path, None)
+            .expect("a regular pack in the same directory should be reviewable through an alias");
+
+        let queued = json!({"models_dir":configured,"model_pack":"fixture.basalt"});
+        let in_use = "This pack is in use by Basalt.";
+        assert_eq!(
+            review_removal(&queued, &path, None).err().as_deref(),
+            Some("This pack is selected for next start.")
+        );
+        // Confirmation checks the queued pack in remove_pack_checked, too.
+        assert!(remove_reviewed(&queued, &review, None)
+            .unwrap_err()
+            .contains("is the active model"));
+        assert_eq!(
+            review_removal(&cfg, &path, Some(&pack)).err().as_deref(),
+            Some(in_use)
+        );
+        assert_eq!(
+            remove_reviewed(&cfg, &review, Some(&pack)).err().as_deref(),
+            Some(in_use)
+        );
+        assert_eq!(fs::read(&pack).unwrap(), b"synthetic pack");
+
+        let outside = root.join("outside.basalt");
+        fs::write(&outside, b"outside").unwrap();
+        assert!(review_removal(&cfg, &outside, None).is_err());
+        let subdir = reviewed.join("subdir");
+        fs::create_dir(&subdir).unwrap();
+        let nested = subdir.join("nested.basalt");
+        fs::write(&nested, b"nested").unwrap();
+        assert!(review_removal(&cfg, &nested, None).is_err());
+
+        remove_reviewed(&cfg, &review, None).unwrap();
+        assert!(!pack.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn desktop_install_uses_the_resolved_models_directory() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let root = temp_dir("desktop-install-alias");
+        let models = root.join("models");
+        let alias = root.join("alias");
+        let other = root.join("other");
+        let file = HfFile {
+            name: "fixture.basalt".into(),
+            size: Some(3),
+            sha256: None,
+        };
+        for dir in [&models, &other] {
+            fs::create_dir(dir).unwrap();
+            fs::write(dir.join(&file.name), b"abc").unwrap();
+        }
+        symlink(&models, &alias).unwrap();
+        let review = pack_destination(&alias, &file, |_| Some(0)).unwrap();
+        assert_eq!(review.mode, DownloadMode::VerifyExisting);
+        let confirm =
+            |dir: &Path| desktop_install_pack(dir, &file, &review, ("", &[]), |_| Some(0), |_| {});
+        assert_eq!(
+            confirm(&models),
+            Ok(PackInstall::NoChecksum {
+                bytes: 3,
+                existing: true
+            })
+        );
+        fs::remove_file(&alias).unwrap();
+        symlink(&other, &alias).unwrap();
+        assert!(matches!(confirm(&alias), Err(PackInstallError::Blocked(_))));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
