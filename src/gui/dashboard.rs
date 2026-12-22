@@ -132,8 +132,9 @@ impl App {
                 }
 
                 ui.add_space(12.0);
-                let replay_known =
-                    snapshot.is_some_and(|s| s.replay_known(self.active_run.as_ref()));
+                let replay_known = snapshot.is_some_and(|s| {
+                    s.replay_known(self.active_run.as_ref(), self.saved_options_hash)
+                });
                 let restart_ready = view.phase == Phase::Ready
                     && !pending_api
                     && engine_matches == Some(true)

@@ -102,6 +102,7 @@ pub struct App {
     cfg_path: PathBuf,
     shared: Arc<Mutex<(Value, u64)>>,
     cfg: Value,
+    saved_options_hash: [u8; 32],
     cfg_exists: bool,
     cfg_error: Option<String>,
     tab: Tab,
@@ -206,6 +207,7 @@ impl App {
         let mut app = App {
             cfg_path,
             shared,
+            saved_options_hash: server::desktop_options_hash(&cfg),
             cfg,
             cfg_exists,
             cfg_error,
@@ -375,7 +377,9 @@ impl App {
             let run = match action {
                 ProcessAction::Start => server::desktop_start(&saved::load(&path)?, &target)?,
                 ProcessAction::Restart => {
-                    server::desktop_restart(&owner.ok_or("No verified owner")?, remembered)?
+                    server::desktop_restart(&owner.ok_or("No verified owner")?, remembered, || {
+                        saved::load(&path)
+                    })?
                 }
                 ProcessAction::Stop => {
                     server::desktop_stop(&owner.ok_or("No verified owner")?)?;
@@ -617,6 +621,7 @@ impl App {
         }
         let previous = self.cfg_exists.then(|| self.cfg.clone());
         self.sync_clean_fields(previous.as_ref(), &cfg, drafts);
+        self.saved_options_hash = server::desktop_options_hash(&cfg);
         self.cfg = cfg;
         if let Ok(mut shared) = self.shared.lock() {
             *shared = (self.cfg.clone(), self.inventory_revision);

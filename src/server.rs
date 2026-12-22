@@ -661,6 +661,35 @@ struct DesktopLaunch {
     default_spawn_router_mtime: Option<std::time::SystemTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     default_spawn_router_hash: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    custom_spawn: Option<DesktopCustomSpawn>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct DesktopCustomSpawn {
+    router_mtime: std::time::SystemTime,
+    router_hash: [u8; 32],
+    options_hash: Option<[u8; 32]>,
+}
+
+impl DesktopLaunch {
+    fn router_seal(&self) -> Option<(std::time::SystemTime, [u8; 32])> {
+        match (
+            &self.custom_spawn,
+            self.default_spawn_router_mtime,
+            self.default_spawn_router_hash,
+        ) {
+            (None, Some(mtime), Some(hash)) => Some((mtime, hash)),
+            (Some(custom), None, None) => Some((custom.router_mtime, custom.router_hash)),
+            _ => None,
+        }
+    }
+
+    fn saved_options_match(&self, hash: [u8; 32]) -> bool {
+        self.custom_spawn
+            .as_ref()
+            .is_none_or(|custom| custom.options_hash == Some(hash))
+    }
 }
 
 struct DesktopRouter {
@@ -710,9 +739,9 @@ impl State {
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).ok()?;
         let saved: Value = serde_json::from_slice(&bytes).ok()?;
-        let sealed = mtime.is_some()
-            && mtime == launch.default_spawn_router_mtime
-            && launch.default_spawn_router_hash == Some(router_hash(&bytes));
+        let sealed = launch
+            .router_seal()
+            .is_some_and(|(modified, hash)| mtime == Some(modified) && sha256(&bytes) == hash);
         (DesktopTarget::from_router(&saved["server"]) == *target
             && saved["models"][0]["model"].as_str() == Some(&launch.pack))
         .then_some((
@@ -818,8 +847,13 @@ pub(crate) struct DesktopSnapshot {
 }
 
 impl DesktopSnapshot {
-    pub fn replay_known(&self, remembered: Option<&DesktopRun>) -> bool {
-        remembered.is_some_and(|run| run.matches(self)) || self.sealed_settings.is_some()
+    pub fn replay_known(&self, remembered: Option<&DesktopRun>, saved_options: [u8; 32]) -> bool {
+        remembered.is_some_and(|run| run.matches(self))
+            || (self.sealed_settings.is_some()
+                && self
+                    .owner
+                    .as_ref()
+                    .is_some_and(|owner| owner.launch.saved_options_match(saved_options)))
     }
 
     pub fn launch_settings(&self, remembered: Option<&DesktopRun>) -> Option<DesktopSettings> {
@@ -1120,10 +1154,13 @@ pub(crate) fn desktop_start(cfg: &Value, seen: &DesktopTarget) -> Result<Desktop
 pub(crate) fn desktop_restart(
     owner: &DesktopOwner,
     remembered: Option<DesktopRun>,
+    load_saved: impl FnOnce() -> Result<Value, String>,
 ) -> Result<DesktopRun, String> {
     let path = config::state_path();
     let _lock = desktop_lock(&path)?;
-    let recipe = live_recipe(&path, owner, remembered)?;
+    let recipe = live_recipe(&path, owner, remembered, || {
+        load_saved().map(|cfg| desktop_spawn_options(&cfg))
+    })?;
     stop_desktop_if(&path, owner, || {
         recipe.validate_paths()?;
         check_replacement_bindings(&owner.launch.target, owner)
@@ -1173,8 +1210,8 @@ fn settings_recipe(
     owner: &DesktopOwner,
     remembered: Option<DesktopRun>,
     cfg: &Value,
-) -> Result<(DesktopRecipe, DesktopSettings), String> {
-    let previous = live_recipe(path, owner, remembered)?;
+) -> Result<(DesktopRecipe, DesktopRecipe, DesktopSettings), String> {
+    let previous = live_recipe(path, owner, remembered, || Ok(desktop_spawn_options(cfg)))?;
     let next = DesktopRecipe::from_config(cfg)?;
     if next.dir != previous.dir
         || next.binary != previous.binary
@@ -1219,7 +1256,7 @@ fn settings_recipe(
         return Err("No restart-required settings differ from the live launch.".into());
     }
     check_replacement_bindings(&DesktopTarget::from_router(&next.router["server"]), owner)?;
-    Ok((next, changes))
+    Ok((previous, next, changes))
 }
 
 fn check_replacement_bindings(next: &DesktopTarget, owner: &DesktopOwner) -> Result<(), String> {
@@ -1253,7 +1290,7 @@ pub(crate) fn desktop_review_settings(
     owner: &DesktopOwner,
     remembered: Option<DesktopRun>,
 ) -> Result<DesktopSettings, String> {
-    settings_recipe(&config::state_path(), owner, remembered, cfg).map(|(_, changes)| changes)
+    settings_recipe(&config::state_path(), owner, remembered, cfg).map(|(_, _, changes)| changes)
 }
 
 pub(crate) fn desktop_apply_settings(
@@ -1264,28 +1301,47 @@ pub(crate) fn desktop_apply_settings(
     review: &[(&str, Value)],
     verify_config: impl FnOnce() -> Result<(), String>,
     save: impl FnOnce() -> Result<(), String>,
-) -> Result<DesktopRun, String> {
-    let path = config::state_path();
-    let _lock = desktop_lock(&path)?;
-    let (recipe, changes) = settings_recipe(&path, owner, remembered, cfg)?;
-    if changes != review {
-        return Err("The launch settings changed since confirmation. Review them again.".into());
-    }
-    let health = health_at(&desktop_agent(), owner.peer)
-        .filter(|h| h.loaded && h.error.is_none())
-        .ok_or("Basalt is no longer ready. No process was stopped.")?;
-    if health.model.as_deref() != Some(model) {
-        return Err("The live model changed since confirmation. No process was stopped.".into());
-    }
-    stop_desktop_if(&path, owner, || {
-        recipe.validate_paths()?;
-        check_replacement_bindings(&DesktopTarget::from_router(&recipe.router["server"]), owner)?;
-        verify_config()
-    })?;
-    save().map_err(|e| {
-        format!("Basalt stopped, but settings were not committed: {e}. No replacement started.")
-    })?;
-    launch_recipe(recipe, &owner.launch.target, &path)
+) -> (Option<DesktopRestore>, Result<DesktopRun, String>) {
+    let mut restore = None;
+    let result = (|| {
+        let path = config::state_path();
+        let _lock = desktop_lock(&path)?;
+        let (previous, recipe, changes) = settings_recipe(&path, owner, remembered, cfg)?;
+        if changes != review {
+            return Err(
+                "The launch settings changed since confirmation. Review them again.".into(),
+            );
+        }
+        let health = health_at(&desktop_agent(), owner.peer)
+            .filter(|h| h.loaded && h.error.is_none())
+            .ok_or("Basalt is no longer ready. No process was stopped.")?;
+        if health.model.as_deref() != Some(model) {
+            return Err(
+                "The live model changed since confirmation. No process was stopped.".into(),
+            );
+        }
+        stop_desktop_if(&path, owner, || {
+            recipe.validate_paths()?;
+            check_replacement_bindings(
+                &DesktopTarget::from_router(&recipe.router["server"]),
+                owner,
+            )?;
+            verify_config()
+        })?;
+        if has_spawn_options(&previous.options) {
+            // Settings do not change the selection; leave the saved edits pending on Restore.
+            restore = Some(DesktopRestore {
+                recipe: previous,
+                selection: None,
+                model: health.model,
+            });
+        }
+        save().map_err(|e| {
+            format!("Basalt stopped, but settings were not committed: {e}. No replacement started.")
+        })?;
+        launch_recipe(recipe, &owner.launch.target, &path)
+    })();
+    (restore, result)
 }
 
 impl DesktopRecipe {
@@ -1302,7 +1358,7 @@ impl DesktopRecipe {
             dir,
             binary,
             router,
-            options: json!({"env": cfg["env"], "extra_args": cfg["extra_args"]}),
+            options: desktop_spawn_options(cfg),
             timeout_secs: config::i(cfg, "startup_timeout", 300).max(1) as u64,
         })
     }
@@ -1343,8 +1399,8 @@ pub(crate) fn resolve_desktop_pack(model: &Path) -> Result<String, String> {
     desktop_pack_path(&model).ok_or_else(|| "The pack path is not valid text.".into())
 }
 
-/// The live recipe is never serialized as a second config. Spawn overrides stay
-/// in memory. A reopened default launch can replay its unchanged router file.
+/// The live recipe is never serialized as a second config. After reopen,
+/// replay needs the sealed router and (for custom launches) matching saved options.
 #[derive(Clone)]
 struct DesktopRecipe {
     dir: PathBuf,
@@ -1398,9 +1454,25 @@ impl DesktopRun {
     }
 }
 
-fn router_hash(bytes: &[u8]) -> [u8; 32] {
+fn sha256(bytes: &[u8]) -> [u8; 32] {
     use sha2::Digest as _;
     sha2::Sha256::digest(bytes).into()
+}
+
+fn desktop_spawn_options(cfg: &Value) -> Value {
+    json!({"env": cfg["env"], "extra_args": cfg["extra_args"]})
+}
+
+fn has_spawn_options(options: &Value) -> bool {
+    options["env"].as_object().is_some_and(|v| !v.is_empty())
+        || options["extra_args"]
+            .as_array()
+            .is_some_and(|v| !v.is_empty())
+}
+
+pub(crate) fn desktop_options_hash(cfg: &Value) -> [u8; 32] {
+    // serde_json sorts object keys; keep argument order and all JSON value types.
+    sha256(&serde_json::to_vec(&[&cfg["env"], &cfg["extra_args"]]).unwrap())
 }
 
 fn launch_recipe(
@@ -1417,12 +1489,19 @@ fn launch_recipe(
     let router = serde_json::to_vec_pretty(&recipe.router).unwrap();
     std::fs::write(&router_path, &router)
         .map_err(|e| format!("Cannot write {}: {e}", router_path.display()))?;
-    let default_spawn_router_mtime = (recipe.options["env"].as_object().is_none_or(Map::is_empty)
-        && recipe.options["extra_args"]
-            .as_array()
-            .is_none_or(Vec::is_empty))
-    .then(|| std::fs::metadata(&router_path).ok()?.modified().ok())
-    .flatten();
+    let router_mtime = std::fs::metadata(&router_path)
+        .and_then(|meta| meta.modified())
+        .ok();
+    let custom = has_spawn_options(&recipe.options);
+    // An older reader ignores custom_spawn. Never also give it a default seal.
+    let default_spawn_router_mtime = router_mtime.filter(|_| !custom);
+    let custom_spawn = router_mtime
+        .filter(|_| custom)
+        .map(|router_mtime| DesktopCustomSpawn {
+            router_mtime,
+            router_hash: sha256(&router),
+            options_hash: Some(desktop_options_hash(&recipe.options)),
+        });
     // Repeat the guard after writing the router, immediately before spawning.
     ensure_idle(state_path, seen, &target)?;
     let log = config::log_path();
@@ -1444,7 +1523,8 @@ fn launch_recipe(
             started_secs: unix_seconds(),
             timeout_secs: recipe.timeout_secs,
             default_spawn_router_mtime,
-            default_spawn_router_hash: default_spawn_router_mtime.map(|_| router_hash(&router)),
+            default_spawn_router_hash: default_spawn_router_mtime.map(|_| sha256(&router)),
+            custom_spawn,
         };
         save_state(&State {
             pid: Some(child.id()),
@@ -1602,7 +1682,7 @@ pub(crate) enum DesktopSelection {
 #[derive(Clone)]
 pub(crate) struct DesktopRestore {
     recipe: DesktopRecipe,
-    pub selection: DesktopSelection,
+    pub selection: Option<DesktopSelection>,
     pub model: Option<String>,
 }
 
@@ -1612,8 +1692,9 @@ impl DesktopRestore {
             return model;
         }
         let (path, fallback) = match &self.selection {
-            DesktopSelection::Pack(path) => (path, "previous pack"),
-            DesktopSelection::Engine(path) => (path, "previous engine"),
+            Some(DesktopSelection::Pack(path)) => (path, "previous pack"),
+            Some(DesktopSelection::Engine(path)) => (path, "previous engine"),
+            None => return "previous launch",
         };
         path.file_name()
             .and_then(|n| n.to_str())
@@ -1625,6 +1706,7 @@ fn live_recipe(
     path: &Path,
     owner: &DesktopOwner,
     remembered: Option<DesktopRun>,
+    load_options: impl FnOnce() -> Result<Value, String>,
 ) -> Result<DesktopRecipe, String> {
     let state = read_desktop_state(path)?;
     let (_, router) = state
@@ -1641,11 +1723,23 @@ fn live_recipe(
     if !router.sealed {
         return Err(DESKTOP_REPLAY_UNAVAILABLE.into());
     }
+    let options = if owner.launch.custom_spawn.is_some() {
+        let options = load_options().map_err(|_| DESKTOP_REPLAY_UNAVAILABLE)?;
+        if !owner
+            .launch
+            .saved_options_match(desktop_options_hash(&options))
+        {
+            return Err(DESKTOP_REPLAY_UNAVAILABLE.into());
+        }
+        options
+    } else {
+        Value::Null
+    };
     Ok(DesktopRecipe {
         dir: PathBuf::from(state.engine_dir.ok_or("No verified engine directory.")?),
         binary: owner.launch.identity.executable.clone(),
         router: router.value,
-        options: Value::Null,
+        options,
         timeout_secs: owner.launch.timeout_secs,
     })
 }
@@ -1653,6 +1747,7 @@ fn live_recipe(
 pub(crate) fn desktop_switch(
     owner: &DesktopOwner,
     remembered: Option<DesktopRun>,
+    cfg: &Value,
     change: &DesktopSelection,
     confirmed_model: Option<&str>,
     check_config: impl FnOnce() -> Result<(), String>,
@@ -1661,7 +1756,7 @@ pub(crate) fn desktop_switch(
     desktop_switch_at(
         &config::state_path(),
         owner,
-        remembered,
+        (cfg, remembered),
         change,
         confirmed_model,
         check_config,
@@ -1672,7 +1767,7 @@ pub(crate) fn desktop_switch(
 fn desktop_switch_at(
     path: &Path,
     owner: &DesktopOwner,
-    remembered: Option<DesktopRun>,
+    (cfg, remembered): (&Value, Option<DesktopRun>),
     change: &DesktopSelection,
     confirmed_model: Option<&str>,
     check_config: impl FnOnce() -> Result<(), String>,
@@ -1681,7 +1776,7 @@ fn desktop_switch_at(
     let mut restore = None;
     let result = (|| {
         let _lock = desktop_lock(path)?;
-        let previous = live_recipe(path, owner, remembered)?;
+        let previous = live_recipe(path, owner, remembered, || Ok(desktop_spawn_options(cfg)))?;
         let mut next = previous.clone();
         let undo = match change {
             DesktopSelection::Pack(pack) => {
@@ -1705,7 +1800,7 @@ fn desktop_switch_at(
         stop_desktop_if(path, owner, check_config)?;
         restore = Some(DesktopRestore {
             recipe: previous,
-            selection: undo,
+            selection: Some(undo),
             model: health.model,
         });
         save_selection()?;
@@ -2015,6 +2110,7 @@ mod tests {
             timeout_secs: 60,
             default_spawn_router_mtime: None,
             default_spawn_router_hash: None,
+            custom_spawn: None,
         };
         let owner = DesktopOwner {
             launch: launch.clone(),
@@ -2104,7 +2200,8 @@ mod tests {
             default_spawn_router_mtime: Some(
                 std::fs::metadata(&router).unwrap().modified().unwrap(),
             ),
-            default_spawn_router_hash: Some(router_hash(&std::fs::read(&router).unwrap())),
+            default_spawn_router_hash: Some(sha256(&std::fs::read(&router).unwrap())),
+            custom_spawn: None,
         };
         let state = json!(State {
             pid: Some(launch.identity.pid),
@@ -2155,7 +2252,7 @@ mod tests {
             let (restore, result) = desktop_switch_at(
                 &path,
                 &owner,
-                None,
+                (&cfg, None),
                 &DesktopSelection::Pack(b.clone()),
                 Some("alpha"),
                 || Ok(()),
@@ -2175,6 +2272,13 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn reopened_desktop_recipe_refuses_a_changed_router_with_the_same_mtime() {
+        for custom in [false, true] {
+            assert_replay_requires_sealed_router(custom);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_replay_requires_sealed_router(custom: bool) {
         let root = std::env::temp_dir().join("desktop-replay-router");
         std::fs::create_dir(&root).unwrap();
         std::fs::create_dir(root.join("bin")).unwrap();
@@ -2184,6 +2288,8 @@ mod tests {
         std::fs::write(&pack, b"fixture").unwrap();
         let cfg = json!({"host":"127.0.0.1", "port":8123, "engine_dir":root,
                          "model_pack":pack, "engine_args":{"max-context":262144}});
+        let options: Value = serde_json::from_str(r#"{"env":{"Z":"two","A":"one"}}"#).unwrap();
+        let reordered: Value = serde_json::from_str(r#"{"env":{"A":"one","Z":"two"}}"#).unwrap();
         let mut router = generate_serve_config(&cfg).unwrap();
         let text = serde_json::to_vec_pretty(&router).unwrap();
         let router_path = root.join("serve.json");
@@ -2195,8 +2301,13 @@ mod tests {
             pack: desktop_pack_path(&pack).unwrap(),
             started_secs: unix_seconds(),
             timeout_secs: 5,
-            default_spawn_router_mtime: Some(mtime),
-            default_spawn_router_hash: Some(router_hash(&text)),
+            default_spawn_router_mtime: (!custom).then_some(mtime),
+            default_spawn_router_hash: (!custom).then(|| sha256(&text)),
+            custom_spawn: custom.then(|| DesktopCustomSpawn {
+                router_mtime: mtime,
+                router_hash: sha256(&text),
+                options_hash: Some(desktop_options_hash(&options)),
+            }),
         };
         let path = root.join("server.json");
         std::fs::write(
@@ -2217,11 +2328,25 @@ mod tests {
             launch,
             peer: "127.0.0.1:8123".parse().unwrap(),
         };
+        let load_options = || {
+            assert!(
+                custom,
+                "a default launch never reads saved options for replay"
+            );
+            Ok(desktop_spawn_options(&reordered))
+        };
         let remembered = DesktopRun {
-            recipe: live_recipe(&path, &owner, None).unwrap(),
+            recipe: live_recipe(&path, &owner, None, load_options).unwrap(),
             launch: owner.launch.clone(),
         };
-        assert!(remembered.recipe.options.is_null());
+        assert_eq!(
+            remembered.recipe.options,
+            if custom {
+                desktop_spawn_options(&options)
+            } else {
+                Value::Null
+            }
+        );
         assert_eq!(remembered.recipe.router["models"][0]["max-context"], 262144);
         router["models"][0]["max-context"] = json!(8192);
         std::fs::write(&router_path, serde_json::to_vec_pretty(&router).unwrap()).unwrap();
@@ -2235,8 +2360,11 @@ mod tests {
             std::fs::metadata(&router_path).unwrap().modified().unwrap(),
             mtime
         );
-        assert!(live_recipe(&path, &owner, None).is_err());
-        assert!(live_recipe(&path, &owner, Some(remembered)).is_err());
+        assert!(matches!(
+            live_recipe(&path, &owner, None, || panic!("verify the router before reading options")),
+            Err(e) if e == DESKTOP_REPLAY_UNAVAILABLE
+        ));
+        assert!(live_recipe(&path, &owner, Some(remembered), load_options).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2250,12 +2378,14 @@ mod tests {
             timeout_secs: 5,
         };
         let mut restore = DesktopRestore {
-            selection: DesktopSelection::Pack(PathBuf::from(recipe.pack().unwrap())),
+            selection: Some(DesktopSelection::Pack(PathBuf::from(
+                recipe.pack().unwrap(),
+            ))),
             recipe,
             model: None,
         };
         assert_eq!(restore.name(), "alpha.basalt");
-        restore.selection = DesktopSelection::Engine(restore.recipe.dir.clone());
+        restore.selection = Some(DesktopSelection::Engine(restore.recipe.dir.clone()));
         assert_eq!(restore.name(), "v0.1.0");
         restore.model = Some("confirmed-live".into());
         assert_eq!(restore.name(), "confirmed-live");

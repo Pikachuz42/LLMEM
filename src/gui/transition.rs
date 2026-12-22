@@ -21,11 +21,14 @@ pub(super) struct Attempt {
 }
 
 impl Attempt {
-    pub fn settings(description: String, result: Result<DesktopRun, String>) -> Self {
+    pub fn replacement(
+        description: String,
+        (restore, result): (Option<DesktopRestore>, Result<DesktopRun, String>),
+    ) -> Self {
         Self {
             description,
             expected_model: None,
-            restore: None,
+            restore,
             result,
         }
     }
@@ -96,7 +99,7 @@ impl App {
         let can_restart = unchanged
             && view
                 .snapshot
-                .is_some_and(|s| s.replay_known(self.active_run.as_ref()));
+                .is_some_and(|s| s.replay_known(self.active_run.as_ref(), self.saved_options_hash));
         let choice = dialog::confirm(
             ctx,
             "Use this selection?",
@@ -145,10 +148,11 @@ impl App {
         let description = format!("Switch to {}", choice.label);
         self.begin_transition(description.clone());
         std::thread::spawn(move || {
-            let (restore, result) = match saved::versioned(&path) {
-                Ok((_, revision)) => server::desktop_switch(
+            let outcome = match saved::versioned(&path) {
+                Ok((cfg, revision)) => server::desktop_switch(
                     &owner,
                     remembered,
+                    &cfg,
                     &choice.selection,
                     choice.confirmed_model.as_deref(),
                     || {
@@ -159,12 +163,10 @@ impl App {
                 ),
                 Err(error) => (None, Err(error)),
             };
-            let _ = tx.send(Msg::Attempt(Box::new(Attempt {
+            let _ = tx.send(Msg::Attempt(Box::new(Attempt::replacement(
                 description,
-                expected_model: None,
-                restore,
-                result,
-            })));
+                outcome,
+            ))));
         });
     }
 
@@ -187,7 +189,10 @@ impl App {
         self.begin_transition(description.clone());
         std::thread::spawn(move || {
             let result = server::desktop_restore(&restore, &seen, || {
-                saved::select(&tx, &path, &restore.selection)
+                if let Some(selection) = &restore.selection {
+                    saved::select(&tx, &path, selection)?;
+                }
+                Ok(())
             });
             let _ = tx.send(Msg::Attempt(Box::new(Attempt {
                 description,

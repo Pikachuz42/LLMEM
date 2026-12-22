@@ -392,7 +392,7 @@ impl App {
             self.transition,
             Some(transition::Transition::Failed(_, Some(_)))
         ) {
-            return Err("Resolve the failed switch or restore before applying settings.");
+            return Err("Resolve the failed restart or restore before applying settings.");
         }
         if view.phase != Phase::Ready {
             return Err("Apply requires a ready, managed server.");
@@ -404,7 +404,7 @@ impl App {
             .owner
             .as_ref()
             .ok_or("External server · Save for later only.")?;
-        if !snapshot.replay_known(self.active_run.as_ref()) {
+        if !snapshot.replay_known(self.active_run.as_ref(), self.saved_options_hash) {
             return Err(server::DESKTOP_REPLAY_UNAVAILABLE);
         }
         let model = snapshot
@@ -479,14 +479,14 @@ impl App {
         let description = "Apply settings".to_owned();
         self.begin_transition(description.clone());
         std::thread::spawn(move || {
-            let result = (|| {
+            let checked = (|| {
                 let (mut cfg, current) = saved::versioned(&path)?;
                 if current != revision {
                     return Err("Configuration changed on disk. Reload it and review again.".into());
                 }
                 patch(&mut cfg, &edits)?;
                 validate_apply(&cfg)?;
-                server::desktop_apply_settings(
+                Ok(server::desktop_apply_settings(
                     &cfg,
                     &owner,
                     run,
@@ -509,11 +509,12 @@ impl App {
                             )
                         }
                     },
-                )
+                ))
             })();
-            let _ = tx.send(Msg::Attempt(Box::new(transition::Attempt::settings(
+            let outcome = checked.unwrap_or_else(|error| (None, Err(error)));
+            let _ = tx.send(Msg::Attempt(Box::new(transition::Attempt::replacement(
                 description,
-                result,
+                outcome,
             ))));
         });
     }

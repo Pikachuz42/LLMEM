@@ -8,9 +8,11 @@ const ENGINE: &str = r##"
 use std::{fs, io::{Read, Write}, net::TcpListener, path::PathBuf, time::{Duration, Instant}};
 fn main() {
     let args: Vec<_> = std::env::args_os().collect();
-    assert_eq!(args.len(), 4);
     assert_eq!(&args[1], "serve");
     assert_eq!(&args[2], "--config");
+    let extra = args.get(4..).unwrap();
+    assert!(extra.is_empty() || extra == ["--fixture-extra", "fixture-value"]);
+    let marker = std::env::var("LLMEM_TEST_OVERRIDE").as_deref() == Ok("synthetic-private-marker-r4");
     let router = PathBuf::from(&args[3]);
     let config = fs::read_to_string(&router).unwrap();
     let number = |key: &str| config.split_once(key).unwrap().1.trim_start()
@@ -18,6 +20,7 @@ fn main() {
     let listener = TcpListener::bind(("127.0.0.1", number("\"port\":") as u16)).unwrap();
     listener.set_nonblocking(true).unwrap();
     println!("fixture bound");
+    println!("fixture options extra={} marker={marker}", !extra.is_empty());
     let beta = config.contains("/beta.basalt\"");
     let ctx = number("\"max-context\":");
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -47,6 +50,15 @@ fn main() {
 
 #[test]
 fn ordinary_restart_and_unnamed_restore_launch_the_verified_recipe() {
+    isolated("lifecycle-process", |dir| exercise(dir, false));
+}
+
+#[test]
+fn reopened_custom_options_preserve_the_live_recipe() {
+    isolated("lifecycle-custom", |dir| exercise(dir, true));
+}
+
+fn isolated(name: &str, exercise: impl FnOnce(&Path)) {
     // A child test isolates the paths; never mutate the test runner's global environment.
     const SANDBOX: &str = "LLMEM_TEST_LIFECYCLE_SANDBOX";
     if let Some(dir) = env::var_os(SANDBOX) {
@@ -57,7 +69,7 @@ fn ordinary_restart_and_unnamed_restore_launch_the_verified_recipe() {
         exercise(&dir);
         return;
     }
-    let dir = root("lifecycle-process");
+    let dir = root(name);
     fs::write(dir.join("fixture-only"), b"desktop test").unwrap();
     let name = thread::current().name().unwrap().to_owned();
     let mut cmd = Command::new(env::current_exe().unwrap());
@@ -157,7 +169,51 @@ fn click(app: &mut App, ctx: &egui::Context, pos: Pos2) {
     }
 }
 
-fn exercise(root: &Path) {
+fn reopen_ready(path: &Path, ctx: &egui::Context) -> App {
+    let mut app = App::new(Some(path.to_owned()));
+    wait(&mut app, ctx, "reopened with owned Ready", |app| {
+        let view = app.live.view(Instant::now());
+        view.phase == Phase::Ready
+            && view.snapshot.is_some_and(|s| s.owner.is_some())
+            && app.installed.is_some()
+            && app.engine.inventory.is_some()
+    });
+    assert!(app.active_run.is_none());
+    app
+}
+
+fn replay_known(app: &App) -> bool {
+    app.live
+        .view(Instant::now())
+        .snapshot
+        .unwrap()
+        .replay_known(app.active_run.as_ref(), app.saved_options_hash)
+}
+
+fn restart_refused(app: &mut App, ctx: &egui::Context, pid: u32) {
+    let record = fs::read(config::state_path()).unwrap();
+    let router = fs::read(config::serve_config_path()).unwrap();
+    let log = fs::read(config::log_path()).unwrap();
+    // Exercise the worker even if the control is already disabled or the last paint is stale.
+    app.run_action(Action::Process(ProcessAction::Restart));
+    wait(app, ctx, "Restart worker refused replay", |app| {
+        app.busy.is_none() && app.last_done_ok == Some(false)
+    });
+    assert_eq!(
+        app.job_log.back().map(String::as_str),
+        Some(server::DESKTOP_REPLAY_UNAVAILABLE)
+    );
+    assert!(!sys::desktop_process_gone(pid));
+    assert_eq!(fs::read(config::state_path()).unwrap(), record);
+    assert_eq!(fs::read(config::serve_config_path()).unwrap(), router);
+    assert_eq!(fs::read(config::log_path()).unwrap(), log);
+    wait(app, ctx, "same owned launch still Ready", |app| {
+        let view = app.live.view(Instant::now());
+        view.phase == Phase::Ready && view.snapshot.is_some_and(|s| s.owner.is_some())
+    });
+}
+
+fn exercise(root: &Path, custom: bool) {
     let dir = root.join("engine");
     fs::create_dir_all(dir.join("bin")).unwrap();
     let fixture = root.join("fixture.rs");
@@ -186,8 +242,16 @@ fn exercise(root: &Path) {
     let next_port = reserve_next.local_addr().unwrap().port();
     drop(reserve_api);
     let path = config::config_path();
-    let initial = json!({"host":"127.0.0.1", "port":port, "models_dir":root, "engine_dir":dir,
+    let mut initial = json!({"host":"127.0.0.1", "port":port, "models_dir":root, "engine_dir":dir,
         "model_pack":"alpha.basalt", "engine_args":{"max-context":262144}});
+    let with_options = |mut cfg: Value| {
+        cfg["env"] = json!({"LLMEM_TEST_OVERRIDE":"synthetic-private-marker-r4"});
+        cfg["extra_args"] = json!(["--fixture-extra", "fixture-value"]);
+        cfg
+    };
+    if custom {
+        initial = with_options(initial);
+    }
     let read_saved = || serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap();
     fs::write(&path, initial.to_string()).unwrap();
     let ctx = context();
@@ -234,17 +298,74 @@ fn exercise(root: &Path) {
 
     let ctx = context();
     drop(app);
-    let mut app = App::new(Some(path.clone()));
-    wait(&mut app, &ctx, "reopened with verified launch", |app| {
-        let view = app.live.view(Instant::now());
-        view.phase == Phase::Ready
-            && view.snapshot.is_some_and(|s| s.replay_known(None))
-            && app.installed.is_some()
-            && app.engine.inventory.is_some()
-    });
+    let mut app = reopen_ready(&path, &ctx);
+    assert!(
+        replay_known(&app),
+        "an owned launch with unchanged saved options must be replayable after reopen"
+    );
+    if custom {
+        let changed = json!({"LLMEM_TEST_OVERRIDE":"different fixture value"});
+        let added =
+            json!({"LLMEM_TEST_OVERRIDE":pending["env"]["LLMEM_TEST_OVERRIDE"],"ADDED":"fixture"});
+        let reversed = json!(["fixture-value", "--fixture-extra"]);
+        for (env, args) in [
+            (changed, pending["extra_args"].clone()),
+            (added, pending["extra_args"].clone()),
+            (pending["env"].clone(), reversed),
+            (json!({}), json!([])),
+        ] {
+            assert!(replay_known(&app), "the last loaded config still matches");
+            let mut drift = pending.clone();
+            drift["env"] = env;
+            drift["extra_args"] = args;
+            fs::write(&path, drift.to_string()).unwrap();
+            restart_refused(&mut app, &ctx, second);
+            assert_eq!(read_saved(), drift);
+        }
+        app.run_action(Action::Reload(egui::Id::new("fixture-reload")));
+        wait(&mut app, &ctx, "mismatching options loaded", |app| {
+            app.busy.is_none() && app.cfg["env"] == json!({})
+        });
+        assert!(!replay_known(&app));
+
+        let state = config::state_path();
+        let sealed = fs::read_to_string(&state).unwrap();
+        assert!(
+            !sealed.contains("synthetic-private-marker-r4") && !sealed.contains("--fixture-extra")
+        );
+        let mut incomplete: Value = serde_json::from_str(&sealed).unwrap();
+        let launch = incomplete["launch"].as_object_mut().unwrap();
+        assert!(!launch.contains_key("default_spawn_router_hash"));
+        assert!(!launch.contains_key("default_spawn_router_mtime"));
+        assert!(launch["custom_spawn"]
+            .as_object_mut()
+            .unwrap()
+            .remove("options_hash")
+            .is_some());
+        fs::write(&path, pending.to_string()).unwrap();
+        for legacy in [false, true] {
+            if legacy {
+                incomplete["launch"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("custom_spawn");
+            }
+            fs::write(&state, incomplete.to_string()).unwrap();
+            drop(app);
+            app = reopen_ready(&path, &ctx);
+            assert!(!replay_known(&app));
+            restart_refused(&mut app, &ctx, second);
+        }
+        fs::write(state, sealed).unwrap();
+        drop(app);
+        app = reopen_ready(&path, &ctx);
+    }
     let restart = point(&mut app, &ctx, "Restart");
     pending["port"] = json!(next_port);
     pending["engine_args"]["max-context"] = json!(6144);
+    if !custom {
+        pending = with_options(pending);
+    }
     drop(reserve_next);
     fs::write(&path, pending.to_string()).unwrap();
     click(&mut app, &ctx, restart);
@@ -253,6 +374,11 @@ fn exercise(root: &Path) {
     assert!(sys::desktop_process_gone(second));
     assert_eq!(read_saved(), pending);
 
+    if custom {
+        drop(app);
+        app = reopen_ready(&path, &ctx);
+        assert!(replay_known(&app));
+    }
     app.run_action(Action::UsePack(
         beta.to_string_lossy().into_owned(),
         egui::Id::new("fixture"),
@@ -281,6 +407,15 @@ fn exercise(root: &Path) {
                 .snapshot
                 .is_some_and(|s| s.can_start)
     });
+    if custom {
+        // Restore uses the verified prior recipe even if the saved overrides have since changed.
+        let mut changed = read_saved();
+        changed["env"] = json!({});
+        changed["extra_args"] = json!([]);
+        fs::write(&path, changed.to_string()).unwrap();
+        pending["env"] = changed["env"].clone();
+        pending["extra_args"] = changed["extra_args"].clone();
+    }
     let restore = point(&mut app, &ctx, "Restore alpha.basalt");
     click(&mut app, &ctx, restore);
     let restored = ready(&mut app, &ctx);
@@ -292,9 +427,16 @@ fn exercise(root: &Path) {
     assert_eq!(read_saved(), pending);
     let log = fs::read_to_string(config::log_path()).unwrap();
     assert_eq!(log.lines().filter(|l| *l == "fixture bound").count(), 5);
+    let expected = format!("fixture options extra={custom} marker={custom}");
+    assert_eq!(
+        log.lines()
+            .filter(|l| l.starts_with("fixture options"))
+            .collect::<Vec<_>>(),
+        [expected.as_str(); 5]
+    );
     app.run_action(Action::Process(ProcessAction::Stop));
     wait(&mut app, &ctx, "explicit Stop", |_| {
         sys::desktop_process_gone(restored) && !config::state_path().exists()
     });
-    println!("Verified five launches (A, two unchanged Restarts, failed B, explicit restored A); saved context 6144 versus verified unnamed A health 262144");
+    println!("Verified five launches (A, two unchanged Restarts, failed B, explicit restored A), custom options={custom}; saved context 6144 versus verified unnamed A health 262144");
 }
