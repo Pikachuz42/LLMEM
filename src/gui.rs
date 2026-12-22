@@ -19,8 +19,11 @@ mod dialog;
 mod engine;
 mod library;
 mod live;
+mod logs;
+mod paths;
 mod removal;
 mod saved;
+mod settings;
 mod shell;
 mod transfer;
 mod transition;
@@ -45,6 +48,10 @@ enum Msg {
     Status(Box<Observation>),
     Gpu(Instant, Option<sys::Gpu>),
     Saved(Value, saved::SavedDrafts),
+    Reloaded(Option<Value>, saved::SavedDrafts),
+    PathCheck(paths::Check),
+    Directory(u64, paths::Listing),
+    ApplyReview(Box<Result<dialog::Prompt<settings::Confirm>, String>>),
     LogTail(Vec<String>),
     Versions(engine::Inventory),
     Installed(library::Inventory),
@@ -81,6 +88,9 @@ enum Action {
     RemovePack(String, egui::Id),
     SaveSettings,
     CreateConfig,
+    Browse(paths::Field, egui::Id),
+    Reload(egui::Id),
+    ApplySettings(egui::Id),
 }
 
 pub struct App {
@@ -103,7 +113,8 @@ pub struct App {
     process_job: Option<ProcessAction>,
     process_failed: bool,
     copied: Option<(String, Instant)>,
-    log_tail: Vec<String>,
+    logs: logs::Logs,
+    form: settings::Form,
     installed: Option<library::Inventory>,
     engine: engine::Engine,
     library: library::Library,
@@ -144,15 +155,10 @@ pub struct App {
 impl App {
     fn new(config_override: Option<PathBuf>) -> Self {
         let cfg_path = config_override.unwrap_or_else(config::config_path);
-        let cfg_exists = !std::fs::symlink_metadata(&cfg_path)
-            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-        let (cfg, cfg_error) = match if cfg_exists {
-            saved::load(&cfg_path)
-        } else {
-            Ok(config::default_config())
-        } {
-            Ok(cfg) => (cfg, None),
-            Err(e) => (config::default_config(), Some(e)),
+        let (cfg, cfg_exists, cfg_error) = match saved::open(&cfg_path) {
+            Ok(Some(cfg)) => (cfg, true, None),
+            Ok(None) => (config::default_config(), false, None),
+            Err(e) => (config::default_config(), false, Some(e)),
         };
         let shared = Arc::new(Mutex::new(cfg.clone()));
         let (tx, rx) = channel();
@@ -186,6 +192,11 @@ impl App {
 
         let live = Live::new(&cfg);
         let appearance = Appearance::load();
+        let setup_port = cfg["port"].to_string();
+        let mut logs = logs::Logs::default();
+        if let Some(e) = &cfg_error {
+            logs.diagnostic(e.clone());
+        }
         let mut app = App {
             cfg_path,
             shared,
@@ -205,7 +216,8 @@ impl App {
             process_job: None,
             process_failed: false,
             copied: None,
-            log_tail: Vec::new(),
+            logs,
+            form: settings::Form::default(),
             installed: None,
             engine: engine::Engine::default(),
             library: library::Library::default(),
@@ -233,23 +245,18 @@ impl App {
             s_models_dir: String::new(),
             s_model_pack: String::new(),
             s_install_version: String::new(),
-            i_engines_dir: String::new(),
-            i_models_dir: String::new(),
-            i_port: "8080".to_string(),
+            i_engines_dir: config::state_dir()
+                .join("engines")
+                .to_string_lossy()
+                .into_owned(),
+            i_models_dir: config::state_dir()
+                .join("models")
+                .to_string_lossy()
+                .into_owned(),
+            i_port: setup_port,
         };
-        app.sync_settings();
+        app.sync_clean_fields(None, &app.cfg.clone(), &[]);
         app
-    }
-
-    fn sync_settings(&mut self) {
-        let cfg = self.cfg.clone();
-        self.sync_clean_fields(None, &cfg, &[]);
-        if self.i_engines_dir.is_empty() {
-            self.i_engines_dir = self.s_engines_dir.clone();
-        }
-        if self.i_models_dir.is_empty() {
-            self.i_models_dir = self.s_models_dir.clone();
-        }
     }
 
     fn sync_clean_fields(
@@ -276,52 +283,23 @@ impl App {
         for (index, (input, (key, current))) in
             inputs.into_iter().zip(saved::text_fields(cfg)).enumerate()
         {
-            if old.as_ref().is_none_or(|fields| *input == fields[index].1)
-                || committed
-                    .iter()
-                    .any(|(k, draft)| *k == key && input == draft)
-            {
+            if committed.iter().find(|(k, _)| *k == key).map_or_else(
+                || old.as_ref().is_none_or(|fields| *input == fields[index].1),
+                |(_, submitted)| input == submitted,
+            ) {
                 *input = current;
             }
         }
-        if previous.is_none_or(|cfg| self.s_web_open == config::web(cfg).2) {
+        if committed
+            .iter()
+            .find(|(k, _)| *k == "web.open")
+            .map_or_else(
+                || previous.is_none_or(|cfg| self.s_web_open == config::web(cfg).2),
+                |(_, submitted)| *submitted == self.s_web_open.to_string(),
+            )
+        {
             self.s_web_open = config::web(cfg).2;
         }
-    }
-
-    fn settings_edits(&self) -> Result<Vec<(&'static str, Value, String)>, String> {
-        let entries = [
-            &self.s_port,
-            &self.s_host,
-            &self.s_web_port,
-            &self.s_web_host,
-            &self.s_alias,
-            &self.s_ctx,
-            &self.s_kv,
-            &self.s_ple,
-            &self.s_engines_dir,
-            &self.s_engine_dir,
-            &self.s_models_dir,
-            &self.s_model_pack,
-        ];
-        let parsed = self.settings_fields()?;
-        let mut edits: Vec<_> = saved::text_fields(&self.cfg)
-            .into_iter()
-            .zip(entries)
-            .filter(|((_, old), draft)| old != *draft)
-            .filter_map(|((key, _), draft)| {
-                let value = config::get_dotted(&parsed, key)?.clone();
-                Some((key, value, draft.clone()))
-            })
-            .collect();
-        if self.s_web_open != config::web(&self.cfg).2 {
-            edits.push((
-                "web.open",
-                json!(self.s_web_open),
-                self.s_web_open.to_string(),
-            ));
-        }
-        Ok(edits)
     }
 
     fn start_job<F>(&mut self, label: &str, job: F)
@@ -346,6 +324,7 @@ impl App {
     }
 
     fn report_error(&mut self, e: String) {
+        self.logs.diagnostic(e.clone());
         self.job_log.clear();
         self.job_log.push_back(e);
         self.last_done_ok = Some(false);
@@ -405,6 +384,8 @@ impl App {
         self.download_review.is_some()
             || self.selection_prompt.is_some()
             || self.removal_review.is_some()
+            || self.form.confirm.is_some()
+            || self.form.picker.is_some()
     }
 
     fn run_action(&mut self, a: Action) {
@@ -466,114 +447,12 @@ impl App {
                 self.choose_selection(DesktopSelection::Pack(path.into()), name, opener);
             }
             Action::RemovePack(path, opener) => self.review_removal(path, opener),
-            Action::SaveSettings => match self.settings_edits() {
-                Ok(edits) => {
-                    let path = self.cfg_path.clone();
-                    let ports_changed = edits
-                        .iter()
-                        .any(|(k, _, _)| matches!(*k, "port" | "web.port"));
-                    let drafts = edits
-                        .iter()
-                        .map(|(k, _, text)| (*k, text.clone()))
-                        .collect();
-                    self.start_job("Saving configuration", move |tx| {
-                        saved::edit_drafts(&tx, &path, drafts, |cfg| {
-                            for (key, value, _) in edits {
-                                config::set_dotted(cfg, key, value);
-                            }
-                            if ports_changed {
-                                let port = config::i(cfg, "port", 8080);
-                                if config::web(cfg).0.map(i64::from) == Some(port) {
-                                    return Err(format!(
-                                        "web port must differ from the API port ({port})"
-                                    ));
-                                }
-                            }
-                            Ok(())
-                        })?;
-                        Ok("Settings saved for next start".into())
-                    });
-                }
-                Err(e) => self.report_error(e),
-            },
-            Action::CreateConfig => match self.init_fields() {
-                Ok(cfg) => {
-                    let path = self.cfg_path.clone();
-                    self.start_job("Creating configuration", move |tx| {
-                        saved::create(&tx, &path, &cfg)?;
-                        Ok("Configuration created".into())
-                    });
-                }
-                Err(e) => self.report_error(e),
-            },
+            Action::SaveSettings => self.save_settings(),
+            Action::CreateConfig => self.create_config(),
+            Action::Browse(field, opener) => self.browse(field, opener),
+            Action::Reload(opener) => self.request_reload(opener),
+            Action::ApplySettings(opener) => self.review_apply(opener),
         }
-    }
-
-    fn settings_fields(&self) -> Result<Value, String> {
-        let mut cfg = self.cfg.clone();
-        let port: u16 = crate::cli::port_number(&self.s_port)?;
-        let host = self.s_host.trim();
-        if host.is_empty() {
-            return Err("host cannot be empty (use 0.0.0.0 for LAN, 127.0.0.1 for local)".into());
-        }
-        cfg["port"] = json!(port);
-        cfg["host"] = json!(host);
-        let web_port = if self.s_web_port.trim().is_empty() {
-            Value::Null
-        } else {
-            let p = crate::cli::port_number(&self.s_web_port)?;
-            json!(p)
-        };
-        let web_host = if self.s_web_host.trim().is_empty() {
-            "127.0.0.1".to_string()
-        } else {
-            self.s_web_host.trim().to_string()
-        };
-        config::set_dotted(&mut cfg, "web.port", web_port);
-        config::set_dotted(&mut cfg, "web.host", json!(web_host));
-        config::set_dotted(&mut cfg, "web.open", json!(self.s_web_open));
-        if !self.s_alias.trim().is_empty() {
-            cfg["model_alias"] = json!(self.s_alias.trim());
-        }
-        let ctx: i64 = self
-            .s_ctx
-            .trim()
-            .replace(['_', ' ', ','], "")
-            .parse()
-            .map_err(|_| format!("not a context length: {:?}", self.s_ctx))?;
-        if ctx < 1024 {
-            return Err("max-context must be at least 1024".into());
-        }
-        cfg["engine_args"]["max-context"] = json!(ctx);
-        if !self.s_kv.trim().is_empty() {
-            cfg["engine_args"]["kv"] = json!(self.s_kv.trim());
-        }
-        if !self.s_ple.trim().is_empty() {
-            cfg["engine_args"]["ple-io"] = json!(self.s_ple.trim());
-        }
-        let mut set_if = |key: &str, val: &str| {
-            if !val.trim().is_empty() {
-                cfg[key] = json!(val.trim());
-            }
-        };
-        set_if("engines_dir", &self.s_engines_dir);
-        set_if("engine_dir", &self.s_engine_dir);
-        set_if("models_dir", &self.s_models_dir);
-        set_if("model_pack", &self.s_model_pack);
-        Ok(cfg)
-    }
-
-    fn init_fields(&self) -> Result<Value, String> {
-        let port: u16 = crate::cli::port_number(&self.i_port)?;
-        let mut cfg = config::default_config();
-        cfg["port"] = json!(port);
-        if !self.i_engines_dir.trim().is_empty() {
-            cfg["engines_dir"] = json!(self.i_engines_dir.trim());
-        }
-        if !self.i_models_dir.trim().is_empty() {
-            cfg["models_dir"] = json!(self.i_models_dir.trim());
-        }
-        Ok(cfg)
     }
 
     fn drain(&mut self) {
@@ -583,6 +462,7 @@ impl App {
                 Msg::Progress(d, t) => self.progress = Some((d, t)),
                 Msg::Done { ok, result } => {
                     self.busy = None;
+                    let form = std::mem::take(&mut self.form.job);
                     let process = self.process_job.take();
                     self.last_done_ok = if process.is_some() && ok {
                         None
@@ -597,7 +477,15 @@ impl App {
                         self.live.invalidate();
                         self.next_poll = Instant::now();
                     }
-                    self.push_job_log(result);
+                    if !ok {
+                        self.logs.diagnostic(result.clone());
+                    }
+                    if form {
+                        self.form.notice = Some((ok, result));
+                        self.form.paths = None;
+                    } else {
+                        self.push_job_log(result);
+                    }
                 }
                 Msg::Status(observed) => {
                     self.polling = false;
@@ -609,9 +497,35 @@ impl App {
                 }
                 Msg::Gpu(at, value) => self.gpu = value.map(|gpu| (at, gpu)),
                 Msg::Saved(cfg, drafts) => self.saved(cfg, &drafts),
+                Msg::Reloaded(cfg, drafts) => {
+                    self.cfg_error = None;
+                    if let Some(cfg) = cfg {
+                        self.saved(cfg, &drafts);
+                    }
+                }
+                Msg::PathCheck(check) => {
+                    self.form.checking_paths = false;
+                    self.form.paths = Some((Instant::now(), check));
+                }
+                Msg::Directory(request, listing) => {
+                    if let Some(picker) = &mut self.form.picker {
+                        picker.receive(request, listing);
+                    }
+                }
+                Msg::ApplyReview(result) => {
+                    self.busy = None;
+                    self.form.job = false;
+                    match *result {
+                        Ok(prompt) => self.form.confirm = Some(prompt),
+                        Err(e) => {
+                            self.logs.diagnostic(e.clone());
+                            self.form.notice = Some((false, e));
+                        }
+                    }
+                }
                 Msg::Launched(run) => self.active_run = Some(*run),
                 Msg::Attempt(attempt) => self.receive_attempt(*attempt),
-                Msg::LogTail(lines) => self.log_tail = lines,
+                Msg::LogTail(lines) => self.logs.receive(lines),
                 Msg::Versions(rows) => self.engine.inventory = Some(rows),
                 Msg::Installed(packs) => self.installed = Some(packs),
                 Msg::Latest(revision, res) => self.engine.receive_latest(revision, res),
@@ -650,8 +564,8 @@ impl App {
         if self.cfg.get("hf_author") != cfg.get("hf_author") {
             self.library.reset();
         }
-        let previous = self.cfg.clone();
-        self.sync_clean_fields(Some(&previous), &cfg, drafts);
+        let previous = self.cfg_exists.then(|| self.cfg.clone());
+        self.sync_clean_fields(previous.as_ref(), &cfg, drafts);
         self.cfg = cfg;
         if let Ok(mut shared) = self.shared.lock() {
             *shared = self.cfg.clone();
@@ -659,7 +573,6 @@ impl App {
         if !self.cfg_exists {
             self.cfg_exists = true;
             self.live = Live::new(&self.cfg);
-            self.sync_settings();
         } else {
             self.live.retarget_if_idle(&self.cfg, Instant::now());
         }
@@ -706,7 +619,9 @@ impl App {
     fn draw_bottom(&mut self, ctx: &egui::Context) {
         if self.transfer.is_none()
             && self.transition.is_none()
-            && (self.process_job.is_some() || (self.busy.is_none() && self.last_done_ok.is_none()))
+            && (self.form.job
+                || self.process_job.is_some()
+                || (self.busy.is_none() && self.job_log.is_empty()))
         {
             return;
         }
@@ -721,7 +636,8 @@ impl App {
             if matches!(
                 self.transition,
                 Some(transition::Transition::Working(_) | transition::Transition::Waiting { .. })
-            ) {
+            ) || self.form.job
+            {
                 return;
             }
             if let Some(b) = &self.busy {
@@ -749,7 +665,16 @@ impl App {
                     _ => (String::new(), egui::Color32::GRAY),
                 };
                 if !msg.is_empty() {
-                    ui.label(egui::RichText::new(msg).color(col));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new(msg).color(col));
+                        if !ok {
+                            let logs = ui.link("View logs");
+                            shell::Palette::of(ui).focus_ring(ui, &logs);
+                            if logs.clicked() {
+                                self.tab = Tab::Logs;
+                            }
+                        }
+                    });
                 }
             }
             if self.busy.is_some() {
@@ -766,14 +691,19 @@ impl App {
     }
 
     fn draw_central(&mut self, ctx: &egui::Context) {
+        dialog::restore_focus(ctx);
+        self.check_paths();
         let mut actions: Vec<Action> = Vec::new();
         let margin = if shell::is_narrow(ctx) { 24 } else { 32 };
         let frame =
             egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::same(margin));
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-            if let Some(e) = &self.cfg_error {
-                ui.heading("Could not open the LLMEM configuration");
-                ui.label(e);
+            if self.tab == Tab::Logs {
+                self.draw_logs(ui);
+                return;
+            }
+            if self.cfg_error.is_some() {
+                self.draw_config_error(ui, &mut actions);
                 return;
             }
             if !self.cfg_exists {
@@ -791,199 +721,8 @@ impl App {
         for a in actions {
             self.run_action(a);
         }
+        self.draw_form_prompt(ctx);
     }
-
-    fn draw_init(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        ui.heading("Set up LLMEM");
-        ui.label("Pick where engines and model packs live, then create the config. Everything can be changed later.");
-        ui.add_space(12.0);
-        let path_width = (ui.available_width() - 150.0).clamp(120.0, 420.0);
-        egui::Grid::new("init_grid")
-            .num_columns(2)
-            .spacing([10.0, 8.0])
-            .show(ui, |ui| {
-                ui.label("Engines directory");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.i_engines_dir)
-                        .desired_width(path_width)
-                        .hint_text(r"e.g. D:\basalt"),
-                );
-                ui.end_row();
-                ui.label("Models directory");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.i_models_dir)
-                        .desired_width(path_width)
-                        .hint_text(r"e.g. D:\basalt\models"),
-                );
-                ui.end_row();
-                ui.label("API port");
-                ui.add(egui::TextEdit::singleline(&mut self.i_port).desired_width(100.0));
-                ui.end_row();
-            });
-        ui.add_space(10.0);
-        if ui
-            .add_enabled(self.busy.is_none(), egui::Button::new("Create config"))
-            .clicked()
-        {
-            actions.push(Action::CreateConfig);
-        }
-    }
-
-    fn draw_settings(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        let busy = self.busy.is_some();
-        ui.heading("Settings");
-        ui.label(egui::RichText::new(format!("saved to {}", self.cfg_path.display())).weak());
-        self.draw_appearance(ui);
-        ui.add_space(8.0);
-        let field_width = (ui.available_width() - 182.0).clamp(120.0, 460.0);
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                egui::Grid::new("settings")
-                    .num_columns(2)
-                    .spacing([12.0, 8.0])
-                    .show(ui, |ui| {
-                        section(ui, "Server");
-                        ui.label("API port");
-                        ui.horizontal_wrapped(|ui| {
-                            ui.set_max_width(field_width);
-                            let port = ui.add(
-                                egui::TextEdit::singleline(&mut self.s_port)
-                                    .id(egui::Id::new("settings-api-port"))
-                                    .desired_width(80.0),
-                            );
-                            shell::Palette::of(ui).focus_ring(ui, &port);
-                            ui.label(egui::RichText::new("listen address").weak());
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.s_host)
-                                    .desired_width(140.0)
-                                    .hint_text("0.0.0.0 or 127.0.0.1"),
-                            );
-                        });
-                        ui.end_row();
-
-                        ui.label("Web UI port");
-                        ui.horizontal_wrapped(|ui| {
-                            ui.set_max_width(field_width);
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.s_web_port)
-                                    .desired_width(80.0)
-                                    .hint_text("same as api"),
-                            );
-                            ui.label(egui::RichText::new("address").weak());
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.s_web_host)
-                                    .desired_width(140.0)
-                                    .hint_text("127.0.0.1"),
-                            );
-                            ui.checkbox(&mut self.s_web_open, "open browser when ready");
-                        });
-                        ui.end_row();
-
-                        section(ui, "Model / engine");
-                        ui.label("Model alias");
-                        ui.add(egui::TextEdit::singleline(&mut self.s_alias).desired_width(140.0));
-                        ui.end_row();
-                        ui.label("Max context");
-                        ui.horizontal_wrapped(|ui| {
-                            ui.set_max_width(field_width);
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.s_ctx)
-                                    .desired_width(100.0)
-                                    .hint_text("262144"),
-                            );
-                            ui.label(egui::RichText::new("KV").weak());
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.s_kv)
-                                    .desired_width(60.0)
-                                    .hint_text("int8"),
-                            );
-                            ui.label(egui::RichText::new("ple-io").weak());
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.s_ple)
-                                    .desired_width(60.0)
-                                    .hint_text("ram"),
-                            );
-                        });
-                        ui.end_row();
-
-                        section(ui, "Directories");
-                        ui.label("Engines directory");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.s_engines_dir)
-                                .desired_width(field_width),
-                        );
-                        ui.end_row();
-                        ui.label("Engine directory");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.s_engine_dir)
-                                .desired_width(field_width),
-                        );
-                        ui.end_row();
-                        ui.label("Models directory");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.s_models_dir)
-                                .desired_width(field_width),
-                        );
-                        ui.end_row();
-                        ui.label("Model pack");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.s_model_pack)
-                                .desired_width(field_width),
-                        );
-                        ui.end_row();
-                    });
-                ui.add_space(10.0);
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(!busy, egui::Button::new("Save for next start"))
-                        .clicked()
-                    {
-                        actions.push(Action::SaveSettings);
-                    }
-                    if ui
-                        .add_enabled(!busy, egui::Button::new("Reload from config"))
-                        .clicked()
-                    {
-                        self.sync_settings();
-                    }
-                });
-            });
-    }
-
-    fn draw_logs(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Server log");
-        ui.label(
-            egui::RichText::new(format!(
-                "{}  (refreshes every 2s)",
-                config::log_path().display()
-            ))
-            .weak(),
-        );
-        ui.add_space(6.0);
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .stick_to_bottom(true)
-            .show(ui, |ui| {
-                if self.log_tail.is_empty() {
-                    ui.label(egui::RichText::new("(empty)").weak());
-                }
-                for l in &self.log_tail {
-                    ui.monospace(egui::RichText::new(l).small());
-                }
-            });
-    }
-}
-
-fn section(ui: &mut egui::Ui, title: &str) {
-    ui.end_row();
-    ui.label(
-        egui::RichText::new(title)
-            .strong()
-            .color(shell::Palette::of(ui).action),
-    );
-    ui.label("");
-    ui.end_row();
 }
 
 /// Canonical path without the Windows verbatim prefix (\\?\), for display and config values.
@@ -1055,6 +794,361 @@ pub fn run(config_override: Option<PathBuf>) -> Result<i32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn m3_context() -> egui::Context {
+        let ctx = egui::Context::default();
+        shell::install(&ctx);
+        ctx
+    }
+
+    fn m3_frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+        app.drain();
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1020.0, 1000.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.draw_central(ctx),
+        )
+    }
+
+    fn m3_label(output: &egui::FullOutput, starts: &str) -> Option<egui::Pos2> {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text().starts_with(starts) => {
+                Some(text.pos + text.galley.rect.center().to_vec2())
+            }
+            _ => None,
+        })
+    }
+
+    fn m3_click(app: &mut App, ctx: &egui::Context, pos: egui::Pos2) {
+        for pressed in [true, false] {
+            let _ = m3_frame(
+                app,
+                ctx,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    }
+
+    fn m3_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("m3-{name}-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn m3_setup_suggests_directories_and_default_port() {
+        let root = m3_root("defaults");
+        let app = App::new(Some(root.join("explicit.json")));
+        assert!(!app.cfg_exists);
+        assert_eq!(app.i_port, config::default_config()["port"].to_string());
+        assert_eq!(
+            PathBuf::from(&app.i_engines_dir),
+            config::state_dir().join("engines")
+        );
+        assert_eq!(
+            PathBuf::from(&app.i_models_dir),
+            config::state_dir().join("models")
+        );
+    }
+
+    #[test]
+    fn m3_setup_refuses_a_file_where_a_directory_would_go() {
+        let root = m3_root("path-validation");
+        let file = root.join("models");
+        std::fs::write(&file, b"original contents").unwrap();
+        let mut app = App::new(Some(root.join("explicit.json")));
+        app.i_models_dir = file.to_str().unwrap().into();
+        app.run_action(Action::CreateConfig);
+        let until = Instant::now() + Duration::from_secs(2);
+        while app.busy.is_some() && Instant::now() < until {
+            app.drain();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), b"original contents");
+        assert_eq!(
+            app.last_done_ok,
+            Some(false),
+            "a file is not a usable model directory"
+        );
+        assert!(!app.cfg_path.exists());
+    }
+
+    #[test]
+    fn m3_setup_exposes_browse_and_recovery_without_replacing_config() {
+        let root = m3_root("setup-recovery");
+        let path = root.join("explicit.json");
+        std::fs::write(&path, b"not json").unwrap();
+        let ctx = m3_context();
+        let mut app = App::new(Some(path.clone()));
+        let output = m3_frame(&mut app, &ctx, vec![]);
+        assert_eq!(std::fs::read(&path).unwrap(), b"not json");
+        assert!(
+            m3_label(&output, "Reload from").is_some(),
+            "invalid config has no recovery action"
+        );
+        std::fs::remove_file(&path).unwrap();
+        let mut app = App::new(Some(path));
+        let output = m3_frame(&mut app, &ctx, vec![]);
+        assert!(
+            m3_label(&output, "Browse").is_some(),
+            "setup paths are not browsable"
+        );
+    }
+
+    fn m3_finish(app: &mut App) {
+        let until = Instant::now() + Duration::from_secs(2);
+        while app.busy.is_some() && Instant::now() < until {
+            app.drain();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.busy.is_none() && app.process_job.is_none());
+    }
+
+    #[test]
+    fn m3_setup_reuses_partial_and_populated_directories_without_touching_files() {
+        let root = m3_root("existing-directories");
+        let path = root.join("explicit.json");
+        let mut app = App::new(Some(path.clone()));
+        let engines = root.join("engines");
+        let launch = sys::engine_binary(&engines);
+        let models = root.join("models");
+        std::fs::create_dir_all(launch.parent().unwrap()).unwrap();
+        std::fs::create_dir(&models).unwrap();
+        app.i_engines_dir = engines.to_string_lossy().into();
+        app.i_models_dir = models.to_string_lossy().into();
+        let render = |app: &mut App, prefix| {
+            let ctx = m3_context();
+            let until = Instant::now() + Duration::from_secs(2);
+            loop {
+                if m3_label(&m3_frame(app, &ctx, vec![]), prefix).is_some() {
+                    break;
+                }
+                assert!(Instant::now() < until, "missing next step: {prefix}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        render(&mut app, "Next: Install or select Basalt");
+        std::fs::write(&launch, b"fixture executable bytes").unwrap();
+        app.form.paths = None;
+        render(&mut app, "Next: Add a model pack");
+        let pack = models.join("keep.basalt");
+        std::fs::write(&pack, b"fixture model bytes").unwrap();
+        app.form.paths = None;
+        render(&mut app, "Next: Choose a model pack");
+        app.run_action(Action::CreateConfig);
+        m3_finish(&mut app);
+        let saved = saved::load(&path).unwrap();
+        assert_eq!(saved["engine_dir"].as_str(), engines.to_str());
+        assert_eq!(saved["models_dir"].as_str(), models.to_str());
+        assert_eq!(saved["model_pack"], "");
+        assert_eq!(std::fs::read(launch).unwrap(), b"fixture executable bytes");
+        assert_eq!(std::fs::read(pack).unwrap(), b"fixture model bytes");
+        assert!(app.active_run.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn m3_setup_refuses_broken_links_unreadable_configs_and_paths_that_appeared() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root = m3_root("config-protection");
+        let path = root.join("explicit.json");
+        let absent = root.join("absent");
+        let mut app = App::new(Some(path.clone()));
+        symlink(&absent, &path).unwrap();
+        assert!(saved::open(&path).is_err());
+        assert!(saved::open(&path.join("nested.json")).is_err());
+        app.run_action(Action::CreateConfig);
+        m3_finish(&mut app);
+        assert_eq!(app.last_done_ok, Some(false));
+        assert_eq!(std::fs::read_link(&path).unwrap(), absent);
+        assert!(!absent.exists());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(saved::open(&path).is_err());
+        std::fs::remove_dir(&path).unwrap();
+        let original = b"{\"port\":8123}\n";
+        std::fs::write(&path, original).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root can read mode 000. A normal desktop user must see a read error.
+        if std::fs::File::open(&path).is_err() {
+            let mut blocked = App::new(Some(path.clone()));
+            assert!(blocked.cfg_error.is_some());
+            blocked.run_action(Action::CreateConfig);
+            assert!(blocked.busy.is_none());
+        }
+        app.run_action(Action::CreateConfig);
+        m3_finish(&mut app);
+        assert_eq!(app.last_done_ok, Some(false));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), original);
+    }
+
+    #[test]
+    fn m3_reload_rereads_the_explicit_file() {
+        let root = m3_root("reload-clean");
+        let path = root.join("explicit.json");
+        std::fs::write(&path, br#"{"port":8123}"#).unwrap();
+        let mut app = App::new(Some(path.clone()));
+        app.tab = Tab::Settings;
+        std::fs::write(&path, br#"{"port":8124,"web":{"future":{"keep":true}}}"#).unwrap();
+        let ctx = m3_context();
+        let output = m3_frame(&mut app, &ctx, vec![]);
+        let reload = m3_label(&output, "Reload from").expect("settings has a reload control");
+        m3_click(&mut app, &ctx, reload);
+        let until = Instant::now() + Duration::from_secs(2);
+        while app.busy.is_some() && Instant::now() < until {
+            app.drain();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            app.s_port, "8124",
+            "Reload must reflect the file, not the old in-memory config"
+        );
+        assert_eq!(app.cfg["web"]["future"]["keep"], true);
+        assert_eq!(app.cfg_path, path);
+    }
+
+    #[test]
+    fn m3_reload_cannot_erase_dirty_settings_without_consent() {
+        let root = m3_root("reload-dirty");
+        let path = root.join("explicit.json");
+        std::fs::write(&path, br#"{"port":8123}"#).unwrap();
+        let mut app = App::new(Some(path));
+        app.tab = Tab::Settings;
+        app.s_port = "invalid draft".into();
+        let ctx = m3_context();
+        let output = m3_frame(&mut app, &ctx, vec![]);
+        let reload = m3_label(&output, "Reload from").expect("settings has a reload control");
+        m3_click(&mut app, &ctx, reload);
+        assert_eq!(
+            app.s_port, "invalid draft",
+            "opening Reload must not discard even an invalid draft"
+        );
+        assert!(app.has_prompt(), "require an explicit discard prompt");
+    }
+
+    #[test]
+    fn m3_save_ack_preserves_a_draft_reverted_to_the_old_value_during_save() {
+        let root = m3_root("save-in-flight");
+        let path = root.join("explicit.json");
+        std::fs::write(
+            &path,
+            br#"{"port":8123,"web":{"open":false,"future":{"keep":1}}}"#,
+        )
+        .unwrap();
+        let mut app = App::new(Some(path.clone()));
+        app.s_port = "8124".into();
+        app.s_web_open = true;
+        app.run_action(Action::SaveSettings);
+        // The worker may finish, but its message has not been merged into the form.
+        app.s_port = "8123".into();
+        app.s_web_open = false;
+        let until = Instant::now() + Duration::from_secs(2);
+        while app.busy.is_some() && Instant::now() < until {
+            app.drain();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let raw: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(
+            raw,
+            json!({"port":8124,"web":{"open":true,"future":{"keep":1}}})
+        );
+        assert_eq!(
+            app.s_port, "8123",
+            "the reverted draft is newer than the submitted edit"
+        );
+        assert!(!app.s_web_open, "the checkbox revert is a newer draft too");
+    }
+
+    #[test]
+    fn m3_settings_distinguishes_save_from_apply() {
+        let root = m3_root("review-settings");
+        let path = root.join("explicit.json");
+        std::fs::write(&path, br#"{"port":8123}"#).unwrap();
+        let mut app = App::new(Some(path.clone()));
+        app.tab = Tab::Settings;
+        app.s_port = "8124".into();
+        let apply = || Action::ApplySettings(egui::Id::new("apply-for-test"));
+        app.run_action(apply());
+        assert!(!app.has_prompt() && app.busy.is_none() && app.process_job.is_none());
+        // Use an External observation: only Save is a permissible effect here.
+        let now = Instant::now();
+        app.live.accept(ready_reply(&app.live, now), now);
+        let output = m3_frame(&mut app, &m3_context(), vec![]);
+        assert!(
+            m3_label(&output, "Apply with restart").is_some(),
+            "Settings has no explicit Apply path"
+        );
+        assert!(m3_label(&output, "Save for later").is_some());
+        assert!(
+            m3_label(&output, "External").is_some(),
+            "explain why Apply is unavailable"
+        );
+        app.run_action(apply());
+        assert!(!app.has_prompt() && app.busy.is_none() && app.process_job.is_none());
+        assert_eq!(std::fs::read(path).unwrap(), br#"{"port":8123}"#);
+    }
+
+    #[test]
+    fn m3_settings_names_saved_pending_port_and_pack_without_moving_live_copy() {
+        let root = m3_root("pending-settings");
+        let path = root.join("explicit.json");
+        std::fs::write(
+            &path,
+            br#"{"host":"127.0.0.1","port":8123,"model_pack":"alpha-pack.basalt"}"#,
+        )
+        .unwrap();
+        let mut app = App::new(Some(path));
+        app.tab = Tab::Settings;
+        let now = Instant::now();
+        app.live.accept(ready_reply(&app.live, now), now);
+        let mut next = app.cfg.clone();
+        next["port"] = json!(8124);
+        next["model_pack"] = json!("beta.basalt");
+        app.saved(next, &[]);
+        let output = m3_frame(&mut app, &m3_context(), vec![]);
+        for label in [
+            "Saved for next start",
+            "API: 127.0.0.1:8124",
+            "Pack: beta.basalt",
+        ] {
+            assert!(m3_label(&output, label).is_some(), "missing {label}");
+        }
+        assert!(m3_label(&output, "Draft ·").is_none());
+        let live = app.live.view(Instant::now());
+        assert_eq!(live.model(), "alpha");
+        assert_eq!(live.apis()[0].1, "http://127.0.0.1:8123/v1");
+    }
+
+    #[test]
+    fn m3_logs_expose_search_pause_and_live_controls() {
+        let root = m3_root("logs-toolbar");
+        let path = root.join("explicit.json");
+        std::fs::write(&path, b"{}").unwrap();
+        let mut app = App::new(Some(path));
+        app.tab = Tab::Logs;
+        let output = m3_frame(&mut app, &m3_context(), vec![]);
+        for text in ["Search", "Pause", "Return to live"] {
+            assert!(
+                m3_label(&output, text).is_some(),
+                "Missing log control: {text}"
+            );
+        }
+    }
 
     fn model_labels(app: &mut App) -> Vec<String> {
         let ctx = egui::Context::default();

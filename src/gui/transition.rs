@@ -20,6 +20,17 @@ pub(super) struct Attempt {
     result: Result<DesktopRun, String>,
 }
 
+impl Attempt {
+    pub fn settings(description: String, result: Result<DesktopRun, String>) -> Self {
+        Self {
+            description,
+            expected_model: None,
+            restore: None,
+            result,
+        }
+    }
+}
+
 pub(super) enum Transition {
     Working(String),
     Waiting {
@@ -178,7 +189,7 @@ impl App {
         });
     }
 
-    fn begin_transition(&mut self, label: String) {
+    pub(super) fn begin_transition(&mut self, label: String) {
         self.process_job = Some(ProcessAction::Restart);
         self.busy = Some(label.clone());
         self.transition = Some(Transition::Working(label));
@@ -216,6 +227,7 @@ impl App {
     fn fail_transition(&mut self, error: String, restore: Option<DesktopRestore>) {
         self.busy = None;
         self.process_failed = true;
+        self.logs.diagnostic(error.clone());
         self.transition = Some(Transition::Failed(error, restore));
     }
 

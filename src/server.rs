@@ -671,6 +671,15 @@ impl State {
     }
 
     fn desktop_launch(&self, state_path: &Path, target: &DesktopTarget) -> Option<&DesktopLaunch> {
+        self.desktop_launch_router(state_path, target)
+            .map(|(launch, _)| launch)
+    }
+
+    fn desktop_launch_router(
+        &self,
+        state_path: &Path,
+        target: &DesktopTarget,
+    ) -> Option<(&DesktopLaunch, Value)> {
         let launch = self.launch.as_ref()?;
         let router = std::path::absolute(state_path.with_file_name("serve.json")).ok()?;
         if &launch.target != target
@@ -688,7 +697,7 @@ impl State {
         let saved: Value = serde_json::from_reader(File::open(router).ok()?).ok()?;
         (DesktopTarget::from_router(&saved["server"]) == *target
             && saved["models"][0]["model"].as_str() == Some(&launch.pack))
-        .then_some(launch)
+        .then_some((launch, saved))
     }
 }
 
@@ -784,6 +793,7 @@ pub(crate) struct DesktopSnapshot {
     pub engine_dir: Option<String>,
     pub elapsed: Option<Duration>,
     pub reason: Option<String>,
+    pub settings: Vec<(&'static str, Value)>,
 }
 
 fn api_url(addr: SocketAddr) -> String {
@@ -858,7 +868,8 @@ fn observe_target(path: &Path, target: &DesktopTarget, state: Option<&State>) ->
         .take_while(|_| Instant::now() < cutoff)
         .filter_map(|addr| health_at(&agent, addr).map(|h| (addr, h)))
         .collect();
-    let launch = state.and_then(|s| s.desktop_launch(path, target));
+    let evidence = state.and_then(|s| s.desktop_launch_router(path, target));
+    let launch = evidence.as_ref().map(|(launch, _)| *launch);
     // Tie the process to the same address that supplied the displayed state. If /health
     // is down we can still stop a proven listener, but there is no copy action.
     let peer = responses.first().map(|(addr, _)| *addr);
@@ -960,6 +971,19 @@ fn observe_target(path: &Path, target: &DesktopTarget, state: Option<&State>) ->
         reason,
         launch_pack: launch.map(|l| l.pack.clone()),
         engine_dir: launch.and_then(|_| state?.engine_dir.clone()),
+        settings: evidence
+            .filter(|_| owner.is_some())
+            .map(|(_, router)| {
+                // Exposed scalar fields only; do not keep the router or spawn overrides here.
+                SETTINGS_FIELDS
+                    .iter()
+                    .filter_map(|&(key, group, field)| {
+                        let v = &settings_group(&router, group)[field];
+                        (!v.is_array() && !v.is_object()).then(|| (key, v.clone()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
         owner,
     }
 }
@@ -1058,6 +1082,152 @@ pub(crate) fn desktop_restart(cfg: &Value, owner: &DesktopOwner) -> Result<Deskt
         );
     }
     stop_desktop(&path, owner)?;
+    launch_recipe(recipe, &owner.launch.target, &path)
+}
+
+// Settings and the router use different names for these editable fields.
+// Everything else, including the resolved pack/executable, must match the live launch.
+const SETTINGS_FIELDS: &[(&str, &str, &str)] = &[
+    ("port", "server", "port"),
+    ("host", "server", "host"),
+    ("web.port", "server", "web-port"),
+    ("web.host", "server", "web-host"),
+    ("web.open", "server", "open"),
+    ("model_alias", "models", "alias"),
+    ("engine_args.max-context", "models", "max-context"),
+    ("engine_args.kv", "models", "kv"),
+    ("engine_args.ple-io", "models", "ple-io"),
+];
+
+pub(crate) type DesktopSettings = Vec<(&'static str, Value)>;
+
+fn settings_group<'a>(router: &'a Value, group: &str) -> &'a Value {
+    if group == "models" {
+        &router[group][0]
+    } else {
+        &router[group]
+    }
+}
+
+/// Settings needs a separate consent path. Dashboard Restart still refuses a
+/// different binding. Neither path can switch the selected engine or pack.
+fn settings_recipe(
+    path: &Path,
+    owner: &DesktopOwner,
+    remembered: Option<DesktopRun>,
+    cfg: &Value,
+) -> Result<(DesktopRecipe, DesktopSettings), String> {
+    let previous = live_recipe(path, owner, remembered)?;
+    let next = DesktopRecipe::from_config(cfg)?;
+    if next.dir != previous.dir
+        || next.binary != previous.binary
+        || next.pack()? != previous.pack()?
+    {
+        return Err("A different model pack or Basalt engine is selected. Review the switch in Models or Engine, or save settings for later.".into());
+    }
+    let mut remainder = next.router.clone();
+    let mut changes = Vec::new();
+    for &(key, group, field) in SETTINGS_FIELDS {
+        let old = settings_group(&previous.router, group).get(field);
+        let new = settings_group(&next.router, group).get(field);
+        if old != new {
+            changes.push((key, new.cloned().unwrap_or_default()));
+            let object = if group == "models" {
+                &mut remainder[group][0]
+            } else {
+                &mut remainder[group]
+            };
+            if let Some(old) = old {
+                object[field] = old.clone();
+            } else if let Some(object) = object.as_object_mut() {
+                object.remove(field);
+            }
+        }
+    }
+    let env = |v: &Value| v["env"].as_object().is_some_and(|v| !v.is_empty());
+    let args = |v: &Value| v["extra_args"].as_array().is_some_and(|v| !v.is_empty());
+    if previous.router != remainder
+        || previous.timeout_secs != next.timeout_secs
+        || ((env(&previous.options) || env(&next.options))
+            && previous.options["env"] != next.options["env"])
+        || ((args(&previous.options) || args(&next.options))
+            && previous.options["extra_args"] != next.options["extra_args"])
+    {
+        return Err(
+            "Other launch options changed. Use an explicit Stop and Start to use those options."
+                .into(),
+        );
+    }
+    if changes.is_empty() {
+        return Err("No restart-required settings differ from the live launch.".into());
+    }
+    check_replacement_bindings(&DesktopTarget::from_router(&next.router["server"]), owner)?;
+    Ok((next, changes))
+}
+
+fn check_replacement_bindings(next: &DesktopTarget, owner: &DesktopOwner) -> Result<(), String> {
+    if next
+        .web
+        .as_ref()
+        .is_some_and(|web| web.port == next.api.port)
+    {
+        return Err("The separate web port must differ from the API port.".into());
+    }
+    for binding in std::iter::once(&next.api).chain(next.web.as_ref()) {
+        if !binding.binds().is_some_and(|addresses| {
+            addresses.into_iter().all(|addr| {
+                sys::desktop_bind_available(addr)
+                    || ((binding == &owner.launch.target.api
+                        || Some(binding) == owner.launch.target.web.as_ref())
+                        && owner.launch.identity.serves(addr))
+            })
+        }) {
+            return Err(format!(
+                "{} is occupied or cannot be verified as available. No process was stopped.",
+                binding.label()
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn desktop_review_settings(
+    cfg: &Value,
+    owner: &DesktopOwner,
+    remembered: Option<DesktopRun>,
+) -> Result<DesktopSettings, String> {
+    settings_recipe(&config::state_path(), owner, remembered, cfg).map(|(_, changes)| changes)
+}
+
+pub(crate) fn desktop_apply_settings(
+    cfg: &Value,
+    owner: &DesktopOwner,
+    remembered: Option<DesktopRun>,
+    model: &str,
+    review: &[(&str, Value)],
+    verify_config: impl FnOnce() -> Result<(), String>,
+    save: impl FnOnce() -> Result<(), String>,
+) -> Result<DesktopRun, String> {
+    let path = config::state_path();
+    let _lock = desktop_lock(&path)?;
+    let (recipe, changes) = settings_recipe(&path, owner, remembered, cfg)?;
+    if changes != review {
+        return Err("The launch settings changed since confirmation. Review them again.".into());
+    }
+    let health = health_at(&desktop_agent(), owner.peer)
+        .filter(|h| h.loaded && h.error.is_none())
+        .ok_or("Basalt is no longer ready. No process was stopped.")?;
+    if health.model.as_deref() != Some(model) {
+        return Err("The live model changed since confirmation. No process was stopped.".into());
+    }
+    stop_desktop_if(&path, owner, || {
+        recipe.validate_paths()?;
+        check_replacement_bindings(&DesktopTarget::from_router(&recipe.router["server"]), owner)?;
+        verify_config()
+    })?;
+    save().map_err(|e| {
+        format!("Basalt stopped, but settings were not committed: {e}. No replacement started.")
+    })?;
     launch_recipe(recipe, &owner.launch.target, &path)
 }
 
@@ -1326,7 +1496,20 @@ pub(crate) fn desktop_running_version(_: &DesktopOwner) -> Option<String> {
 }
 
 fn stop_desktop(path: &Path, owner: &DesktopOwner) -> Result<(), String> {
-    if !owner.launch.identity.terminate(|| still_owns(path, owner)) {
+    stop_desktop_if(path, owner, || Ok(()))
+}
+
+fn stop_desktop_if(
+    path: &Path,
+    owner: &DesktopOwner,
+    check: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let mut verified = Ok(());
+    if !owner.launch.identity.terminate(|| {
+        verified = check();
+        verified.is_ok() && still_owns(path, owner)
+    }) {
+        verified?;
         return Err("Ownership changed or Basalt did not exit. No replacement was started.".into());
     }
     if read_desktop_state(path)?.launch.as_ref() != Some(&owner.launch) {

@@ -1,6 +1,11 @@
 //! A desktop edit changes only the intended keys in the current file.
 use super::{config, json, Msg, Sender, Value};
-use std::{fs, io::Write, path::Path};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::{ErrorKind, Write},
+    path::Path,
+};
 
 fn read(path: &Path) -> Result<(String, Value), String> {
     let error = |e: std::io::Error| format!("Cannot read {}: {e}", path.display());
@@ -68,6 +73,44 @@ pub(super) fn load(path: &Path) -> Result<Value, String> {
     read(path).map(|(_, raw)| effective(&raw))
 }
 
+/// Only a truly absent file is eligible for setup. A broken ancestor is
+/// not a missing file, and a link at the file itself is never edited.
+pub(super) fn open(path: &Path) -> Result<Option<Value>, String> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                super::paths::directory(parent)
+                    .map_err(|e| format!("Cannot access the configuration folder: {e}"))?;
+            }
+            Ok(None)
+        }
+        _ => load(path).map(Some),
+    }
+}
+
+// Keep a change token, not another copy of possibly private spawn options.
+pub(super) type Revision = [u8; 32];
+
+fn revision(text: &str) -> Revision {
+    Sha256::digest(text).into()
+}
+
+pub(super) fn versioned(path: &Path) -> Result<(Value, Revision), String> {
+    read(path).map(|(text, raw)| (effective(&raw), revision(&text)))
+}
+
+pub(super) fn verify(path: &Path, expected: Revision) -> Result<(), String> {
+    let (text, _) = read(path)?;
+    require_revision(&text, expected)
+}
+
+fn require_revision(text: &str, expected: Revision) -> Result<(), String> {
+    if revision(text) != expected {
+        return Err("Configuration changed on disk. Reload it and review again.".into());
+    }
+    Ok(())
+}
+
 pub(super) fn text_fields(cfg: &Value) -> [(&'static str, String); 12] {
     let (port, host, _) = config::web(cfg);
     let arg = |key, default: &str| {
@@ -113,7 +156,20 @@ pub(super) fn edit_drafts(
     drafts: SavedDrafts,
     update: impl FnOnce(&mut Value) -> Result<(), String>,
 ) -> Result<(), String> {
+    edit_checked(tx, path, drafts, None, update)
+}
+
+pub(super) fn edit_checked(
+    tx: &Sender<Msg>,
+    path: &Path,
+    drafts: SavedDrafts,
+    expected: Option<Revision>,
+    update: impl FnOnce(&mut Value) -> Result<(), String>,
+) -> Result<(), String> {
     let (before, mut current) = read(path)?;
+    if let Some(expected) = expected {
+        require_revision(&before, expected)?;
+    }
     update(&mut current)?;
     let text = serde_json::to_string_pretty(&current).map_err(|e| e.to_string())? + "\n";
     let nanos = std::time::SystemTime::now()

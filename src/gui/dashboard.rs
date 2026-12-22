@@ -59,6 +59,9 @@ impl App {
 
                 let apis = view.apis();
                 let mut copy = None;
+                let setup_next = (view.phase == Phase::Stopped)
+                    .then(|| self.next_setup_step())
+                    .flatten();
                 if let Some((addr, url)) = apis.first() {
                     let label = if addr.ip().is_loopback() {
                         "Local API"
@@ -73,7 +76,10 @@ impl App {
                     let reason = snapshot.and_then(|s| s.reason.as_deref());
                     let line = match view.phase {
                         Phase::Checking => "Checking the configured API…",
-                        Phase::Stopped => "Start Basalt to serve the saved model pack.",
+                        Phase::Stopped => setup_next.map_or(
+                            "Start Basalt to serve the saved model pack.",
+                            |(step, _)| step,
+                        ),
                         Phase::Starting => "Waiting for Basalt to answer.",
                         Phase::Loading => "The API is not ready to serve requests yet.",
                         Phase::Failed => {
@@ -147,6 +153,15 @@ impl App {
                         }
                         if control(ui, p, "Stop", enabled, p.danger) {
                             actions.push(Action::Process(ProcessAction::Stop));
+                        }
+                    } else if let Some((_, destination)) = setup_next {
+                        let label = match destination {
+                            Tab::Engine => "Go to Engine",
+                            Tab::Settings => "Go to Settings",
+                            _ => "Go to Models",
+                        };
+                        if control(ui, p, label, enabled, p.text) {
+                            self.tab = destination;
                         }
                     } else if snapshot.is_some_and(|s| s.can_start)
                         && matches!(view.phase, Phase::Stopped | Phase::Failed)
