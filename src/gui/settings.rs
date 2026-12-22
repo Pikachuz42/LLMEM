@@ -1,10 +1,10 @@
 //! Setup and Settings share validation and the desktop-only save/reload flow.
 use super::{
     config, dialog, egui, json,
-    library::{action_button, exact_label},
+    library::action_button,
     paths::{self, Field, Paths},
     saved, server,
-    shell::{heading, Palette},
+    shell::{heading, one_line, path_line, reveal_focus, Palette},
     transition, Action, App, DesktopTarget, Duration, Instant, Msg, Phase, Sender, Tab, Value,
 };
 use egui::{Id, RichText, ScrollArea, TextEdit, TextStyle, Ui};
@@ -64,6 +64,7 @@ fn parsed(key: &str, draft: &str) -> Result<Value, &'static str> {
     Ok(match key {
         "port" => json!(port(s)?),
         "web.port" if s.is_empty() => Value::Null,
+        "web.port" if s == "0" => json!(0),
         "web.port" => json!(port(s)?),
         "web.host" if s.is_empty() => json!("127.0.0.1"),
         "host" | "web.host" => {
@@ -394,7 +395,7 @@ impl App {
             return Err("Resolve the failed switch or restore before applying settings.");
         }
         if view.phase != Phase::Ready {
-            return Err("Apply requires a ready, managed server. Saving does not start Basalt.");
+            return Err("Apply requires a ready, managed server.");
         }
         let snapshot = view
             .snapshot
@@ -441,6 +442,7 @@ impl App {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let reviewed = (|| {
+                saved::preflight(&path)?;
                 let (mut cfg, revision) = saved::versioned(&path)?;
                 if cfg != baseline {
                     return Err("Configuration changed on disk. Reload it and review again.".into());
@@ -490,7 +492,10 @@ impl App {
                     run,
                     &model,
                     &changes,
-                    || saved::verify(&path, revision),
+                    || {
+                        saved::preflight(&path)?;
+                        saved::verify(&path, revision)
+                    },
                     || {
                         if edits.is_empty() {
                             saved::verify(&path, revision)
@@ -575,13 +580,12 @@ impl App {
         }
     }
 
-    fn config_path_label(&self, ui: &mut Ui) {
-        exact_label(
+    fn config_path_field(&self, ui: &mut Ui) -> egui::Response {
+        path_line(
             ui,
-            RichText::new(self.cfg_path.to_string_lossy())
-                .monospace()
-                .weak(),
-        );
+            Id::new("configuration-file"),
+            &self.cfg_path.to_string_lossy(),
+        )
     }
 
     fn config_feedback(&mut self, ui: &mut Ui) {
@@ -591,22 +595,24 @@ impl App {
                 ui.label(RichText::new(job).weak());
             }
         } else if let Some((ok, notice)) = &self.form.notice {
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(if *ok { p.ready } else { p.danger }, notice);
-                if !ok {
-                    logs_link(ui, &mut self.tab);
-                }
-            });
+            one_line(
+                ui,
+                RichText::new(notice).color(if *ok { p.ready } else { p.danger }),
+                notice,
+            );
+            if !ok {
+                logs_link(ui, &mut self.tab);
+            }
         }
     }
 
     pub(super) fn draw_config_error(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let p = Palette::of(ui);
-        ui.heading("Could not open the LLMEM configuration");
-        self.config_path_label(ui);
+        let heading = ui.heading("Could not open the LLMEM configuration");
+        self.config_path_field(ui).labelled_by(heading.id);
         ui.add_space(8.0);
         if let Some(e) = &self.cfg_error {
-            ui.colored_label(p.danger, e);
+            one_line(ui, RichText::new(e).color(p.danger), e);
         }
         ui.label("Repair or replace the file, then reload. LLMEM will not overwrite it.");
         ui.horizontal_wrapped(|ui| {
@@ -621,6 +627,7 @@ impl App {
             if reload.clicked() {
                 actions.push(Action::Reload(reload.id));
             }
+            reveal_focus(&reload);
             if self.form.notice.as_ref().is_none_or(|(ok, _)| *ok) {
                 logs_link(ui, &mut self.tab);
             }
@@ -668,8 +675,8 @@ impl App {
                     bad_port,
                 );
                 ui.add_space(10.0);
-                ui.label(heading("Configuration file", 14.0));
-                self.config_path_label(ui);
+                let label = ui.label(heading("Configuration file", 14.0));
+                self.config_path_field(ui).labelled_by(label.id);
                 if let Some((step, _)) = next.flatten() {
                     ui.label(RichText::new(format!("Next: {step}")).color(p.muted));
                 }
@@ -679,16 +686,16 @@ impl App {
                     && bad_port.is_none();
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    if action_button(
+                    let create = action_button(
                         ui,
                         "Create config",
                         "Create configuration without starting Basalt",
                         enabled,
                         p.action,
                         0.0,
-                    )
-                    .clicked()
-                    {
+                    );
+                    reveal_focus(&create);
+                    if create.clicked() {
                         actions.push(Action::CreateConfig);
                     }
                     // A config may have appeared after the setup window was opened.
@@ -703,12 +710,20 @@ impl App {
                     if reload.clicked() {
                         actions.push(Action::Reload(reload.id));
                     }
+                    reveal_focus(&reload);
                 });
                 self.config_feedback(ui);
             });
     }
 
     pub(super) fn draw_settings(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        ScrollArea::vertical()
+            .id_salt("settings-form")
+            .auto_shrink([false, false])
+            .show(ui, |ui| self.settings_content(ui, actions));
+    }
+
+    fn settings_content(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let p = Palette::of(ui);
         let changes = self.changed_drafts();
         let parsed_error = self.settings_edits().is_err();
@@ -729,37 +744,37 @@ impl App {
         let apply_reason = self.apply_target().err();
         let busy = self.busy.is_some();
         ui.heading("Settings");
-        self.config_path_label(ui);
+        let config = ui.label(RichText::new("Configuration file").weak());
+        self.config_path_field(ui).labelled_by(config.id);
         ui.add_space(5.0);
         self.draw_appearance(ui);
         ui.add_space(8.0);
         ui.separator();
         self.draw_pending(ui);
-        if !changes.is_empty() {
-            let count = changes.len();
-            let restart = changes.iter().any(|(key, _)| {
-                config::SERVER_KEYS.contains(&key.split('.').next().unwrap_or(key))
-            });
-            ui.label(
-                RichText::new(format!(
-                    "Draft · {count} unsaved change{}{}",
-                    if count == 1 { "" } else { "s" },
-                    if restart { " · Restart required" } else { "" }
-                ))
-                .color(p.warning),
-            );
+        for (restart, scope) in [(true, "Restart required"), (false, "No restart needed")] {
+            let fields: Vec<_> = changes
+                .iter()
+                .filter(|(key, _)| {
+                    config::SERVER_KEYS.contains(&key.split('.').next().unwrap_or(key)) == restart
+                })
+                .map(|(key, _)| label(key))
+                .collect();
+            if !fields.is_empty() {
+                let text = format!("Draft · {scope}: {}", fields.join(", "));
+                super::shell::selectable_note(ui, ("draft-scope", restart), &text, p.warning);
+            }
         }
         ui.horizontal_wrapped(|ui| {
-            if action_button(
+            let save = action_button(
                 ui,
                 "Save for later",
                 "Save settings for the next start",
                 !busy && valid && !changes.is_empty(),
                 p.action,
                 0.0,
-            )
-            .clicked()
-            {
+            );
+            reveal_focus(&save);
+            if save.clicked() {
                 actions.push(Action::SaveSettings);
             }
             let apply = action_button(
@@ -773,6 +788,7 @@ impl App {
             if apply.clicked() {
                 actions.push(Action::ApplySettings(apply.id));
             }
+            reveal_focus(&apply);
             let reload = action_button(
                 ui,
                 "Reload from disk",
@@ -784,6 +800,7 @@ impl App {
             if reload.clicked() {
                 actions.push(Action::Reload(reload.id));
             }
+            reveal_focus(&reload);
         });
         if let Some(reason) = apply_reason {
             ui.label(RichText::new(reason).weak());
@@ -791,23 +808,18 @@ impl App {
         self.config_feedback(ui);
         ui.add_space(6.0);
         ui.separator();
-        ScrollArea::vertical()
-            .id_salt("settings-form")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.add_space(7.0);
-                if !super::shell::is_narrow(ui.ctx()) && ui.available_width() >= 622.0 {
-                    ui.columns(2, |cols| {
-                        self.connection_fields(&mut cols[0], collision);
-                        self.tuning_fields(&mut cols[0]);
-                        self.location_fields(&mut cols[1], &errors, actions);
-                    });
-                } else {
-                    self.connection_fields(ui, collision);
-                    self.location_fields(ui, &errors, actions);
-                    self.tuning_fields(ui);
-                }
+        ui.add_space(7.0);
+        if !super::shell::is_narrow(ui.ctx()) && ui.available_width() >= 622.0 {
+            ui.columns(2, |cols| {
+                self.connection_fields(&mut cols[0], collision);
+                self.tuning_fields(&mut cols[0]);
+                self.location_fields(&mut cols[1], &errors, actions);
             });
+        } else {
+            self.connection_fields(ui, collision);
+            self.location_fields(ui, &errors, actions);
+            self.tuning_fields(ui);
+        }
     }
 
     fn connection_fields(&mut self, ui: &mut Ui, collision: bool) {
@@ -841,6 +853,7 @@ impl App {
         );
         let r = ui.checkbox(&mut self.s_web_open, label("web.open"));
         Palette::of(ui).focus_ring(ui, &r);
+        reveal_focus(&r);
     }
 
     fn location_fields(
@@ -895,15 +908,16 @@ impl App {
                     .map_or_else(|| "same as API".into(), |b| b.label())
             ));
         }
-        if let Some(pack) = view.pending_pack(&self.cfg) {
+        if let Some(pack) = view.pending_pack(&self.cfg, self.selected_pack()) {
             pending.push(format!("Pack: {pack}"));
         }
         if let Some(snapshot) = view.snapshot.filter(|s| s.owner.is_some()) {
             let engine = config::s(&self.cfg, "engine_dir");
             if !engine.is_empty()
-                && snapshot.engine_dir.as_ref().is_some_and(|s| {
-                    s.trim_start_matches(r"\\?\") != engine.trim_start_matches(r"\\?\")
-                })
+                && snapshot
+                    .engine_dir
+                    .as_ref()
+                    .is_some_and(|s| !super::engine::same_dir(s, &engine))
             {
                 pending.push("Basalt selection changed".into());
             }
@@ -960,9 +974,10 @@ fn setting_value(key: &str, value: &Value) -> String {
     }
 }
 
-fn logs_link(ui: &mut Ui, tab: &mut Tab) {
+pub(super) fn logs_link(ui: &mut Ui, tab: &mut Tab) {
     let r = ui.link("View logs");
     Palette::of(ui).focus_ring(ui, &r);
+    reveal_focus(&r);
     if r.clicked() {
         *tab = Tab::Logs;
     }
@@ -1002,6 +1017,7 @@ fn text_field(
             )
             .labelled_by(label.id);
         p.focus_ring(ui, &response);
+        reveal_focus(&response);
     });
     if let Some(error) = error {
         ui.colored_label(p.danger, error);
@@ -1036,6 +1052,7 @@ fn path_field(
                 )
                 .labelled_by(label.id);
             p.focus_ring(ui, &response);
+            reveal_focus(&response);
             let browse = action_button(
                 ui,
                 "Browse…",
@@ -1047,6 +1064,7 @@ fn path_field(
             if browse.clicked() {
                 actions.push(Action::Browse(field, browse.id));
             }
+            reveal_focus(&browse);
         });
     });
     if let Some(error) = error {

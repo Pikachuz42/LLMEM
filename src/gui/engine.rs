@@ -2,9 +2,10 @@
 use super::{
     config, egui,
     library::{action_button, exact_label},
-    releases, server, shell, sys, upgrade, Action, App, Instant, Msg, Tab, Value,
+    releases, saved, server, shell, sys, upgrade, Action, App, Instant, Msg, Tab, Value,
 };
 use egui::{RichText, Ui};
+use std::path::Path;
 
 pub(super) struct Inventory {
     source: (String, String),
@@ -21,15 +22,15 @@ pub(super) fn scan(cfg: &Value) -> Inventory {
     let mut rows: Vec<_> = upgrade::installed_engines(&source.0)
         .into_iter()
         .filter(|(_, _, path)| sys::engine_binary(path).is_file())
-        .map(|(_, version, path)| (version, super::show_path(&path)))
+        .filter_map(|(_, version, path)| Some((version, canonical_dir(&path)?)))
         .collect();
     let selected = config::active_engine_dir(cfg)
         .ok()
         .filter(|p| sys::engine_binary(p).is_file())
-        .map(|p| super::show_path(&p));
+        .and_then(|p| canonical_dir(&p));
     if let Some(path) = selected
         .as_ref()
-        .filter(|p| !rows.iter().any(|(_, r)| r == *p))
+        .filter(|p| !rows.iter().any(|(_, r)| same_dir(r, p)))
     {
         rows.push(("Unknown version".into(), path.clone()));
     }
@@ -38,6 +39,55 @@ pub(super) fn scan(cfg: &Value) -> Inventory {
         selected,
         rows,
     }
+}
+
+fn canonical_dir(path: &Path) -> Option<String> {
+    directory_text(&path.canonicalize().ok()?)
+        .ok()
+        .map(str::to_owned)
+}
+
+pub(super) fn directory_text(path: &Path) -> Result<&str, &'static str> {
+    path.to_str().ok_or("The Basalt path is not valid text.")
+}
+
+/// The spelling written to the shared config. canonicalize() adds a verbatim
+/// prefix on Windows; drop it where the path stays absolute. Canonical Unix
+/// paths never start with it.
+pub(super) fn persisted_dir(path: &Path) -> Result<String, &'static str> {
+    let text = directory_text(path)?;
+    Ok(if text.starts_with(r"\\?\") {
+        super::windows_display_path(text)
+    } else {
+        text.to_owned()
+    })
+}
+
+pub(super) fn same_dir(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        super::windows_display_path(a).eq_ignore_ascii_case(&super::windows_display_path(b))
+    } else {
+        a == b
+    }
+}
+
+pub(super) fn release_repo(cfg: &Value) -> String {
+    let repo = config::s(cfg, "github_repo");
+    if repo.is_empty() {
+        config::DEFAULT_GITHUB_REPO.into()
+    } else {
+        repo
+    }
+}
+
+pub(super) fn reviewed_release_config(path: &Path, reviewed_repo: &str) -> Result<Value, String> {
+    let cfg = saved::load(path)?;
+    if release_repo(&cfg) != reviewed_repo {
+        return Err(
+            "Release source changed on disk. Reload Settings and review the source again.".into(),
+        );
+    }
+    Ok(cfg)
 }
 
 #[derive(Default)]
@@ -53,7 +103,10 @@ enum Latest {
     #[default]
     Unchecked,
     Checking,
-    Available(String),
+    Available {
+        repo: String,
+        tag: String,
+    },
     Failed(String),
 }
 
@@ -63,10 +116,10 @@ impl Engine {
         self.latest = Latest::Unchecked;
     }
 
-    pub fn receive_latest(&mut self, revision: u64, result: Result<String, String>) {
+    pub fn receive_latest(&mut self, revision: u64, repo: String, result: Result<String, String>) {
         if revision == self.revision && matches!(self.latest, Latest::Checking) {
             self.latest = match result {
-                Ok(tag) => Latest::Available(tag),
+                Ok(tag) => Latest::Available { repo, tag },
                 Err(e) => Latest::Failed(e),
             };
         }
@@ -86,24 +139,24 @@ impl App {
         if matches!(self.engine.latest, Latest::Checking) {
             return;
         }
-        let repo = config::s(&self.cfg, "github_repo");
-        let repo = if repo.is_empty() {
-            config::DEFAULT_GITHUB_REPO.into()
-        } else {
-            repo
-        };
+        let repo = release_repo(&self.cfg);
+        let path = self.cfg_path.clone();
         self.engine.revision += 1;
         self.engine.latest = Latest::Checking;
         let revision = self.engine.revision;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let result = releases::latest_release(&repo).and_then(|r| {
+            let result = (|| {
+                reviewed_release_config(&path, &repo)?;
+                let r = releases::latest_release(&repo);
+                reviewed_release_config(&path, &repo)?;
+                let r = r?;
                 let version = r.version.ok_or("The release did not report a version.")?;
                 releases::select_asset(&r.assets, version, sys::platform_tag()?)
                     .ok_or("The latest release has no download for this platform.")?;
                 Ok(r.tag)
-            });
-            let _ = tx.send(Msg::Latest(revision, result));
+            })();
+            let _ = tx.send(Msg::Latest(revision, repo, result));
         });
     }
 
@@ -172,7 +225,7 @@ impl App {
             .and_then(|i| {
                 i.rows
                     .iter()
-                    .find(|(_, path)| Some(path.as_str()) == selected)
+                    .find(|(_, path)| selected.is_some_and(|s| same_dir(s, path)))
             })
             .map(|(version, _)| version.as_str());
         let next = next_version.unwrap_or(if inventory.is_some() {
@@ -180,16 +233,9 @@ impl App {
         } else {
             "Checking installation…"
         });
-        let is_live = |path: &str| {
-            live_dir.is_some_and(|dir| {
-                if cfg!(windows) {
-                    dir.trim_start_matches(r"\\?\").eq_ignore_ascii_case(path)
-                } else {
-                    dir == path
-                }
-            })
-        };
+        let is_live = |path: &str| live_dir.is_some_and(|dir| same_dir(dir, path));
         let busy = self.busy.is_some();
+        let repo = release_repo(&self.cfg);
 
         ui.heading("Engine");
         ui.add_space(8.0);
@@ -231,7 +277,7 @@ impl App {
                     }
                     for (version, path) in &inventory.rows {
                         ui.push_id(path, |ui| {
-                            let selected = selected == Some(path);
+                            let selected = selected.is_some_and(|s| same_dir(s, path));
                             let live = is_live(path);
                             let state = match (live, selected) {
                                 (true, true) => "Running · Next start",
@@ -264,7 +310,12 @@ impl App {
                                     ));
                                 }
                             });
-                            exact_label(ui, RichText::new(path).weak().monospace());
+                            let display = if cfg!(windows) {
+                                super::windows_display_path(path)
+                            } else {
+                                path.clone()
+                            };
+                            exact_label(ui, RichText::new(display).weak().monospace());
                             ui.separator();
                         });
                     }
@@ -272,7 +323,10 @@ impl App {
                     ui.label("Checking installed versions…");
                 }
                 ui.add_space(10.0);
-                ui.label(shell::heading("Latest release", 17.0));
+                ui.horizontal(|ui| {
+                    ui.label(shell::heading("Latest release", 17.0));
+                    shell::one_line(ui, RichText::new(&repo).weak(), &repo);
+                });
                 ui.horizontal_wrapped(|ui| {
                     let checking = matches!(self.engine.latest, Latest::Checking);
                     let check_label = if matches!(self.engine.latest, Latest::Failed(_)) {
@@ -305,19 +359,22 @@ impl App {
                                 RichText::new("Check failed · Latest unavailable").color(p.danger),
                             );
                         }
-                        Latest::Available(tag) => {
+                        Latest::Available { repo, tag } => {
                             ui.label(shell::heading(tag, 15.0));
                             if action_button(
                                 ui,
                                 "Install",
-                                format!("Install Basalt {tag}"),
+                                format!("Install Basalt {tag} from {repo}"),
                                 !busy,
                                 p.action,
                                 0.0,
                             )
                             .clicked()
                             {
-                                actions.push(Action::Upgrade(Some(tag.clone())));
+                                actions.push(Action::Upgrade {
+                                    repo: repo.clone(),
+                                    tag: tag.clone(),
+                                });
                             }
                         }
                     }
@@ -344,17 +401,45 @@ impl App {
                     if action_button(
                         ui,
                         "Install tag",
-                        "Install manual Basalt version tag",
+                        format!("Install manual Basalt version tag from {repo}"),
                         !busy && valid,
                         p.text,
                         0.0,
                     )
                     .clicked()
                     {
-                        actions.push(Action::Upgrade(Some(value.to_owned())));
+                        actions.push(Action::Upgrade {
+                            repo: repo.clone(),
+                            tag: value.to_owned(),
+                        });
                     }
                 });
                 ui.label(RichText::new("Installing a version does not restart Basalt.").weak());
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_latest_reply_cannot_replace_current_source_review() {
+        let mut engine = Engine {
+            latest: Latest::Checking,
+            ..Default::default()
+        };
+        let previous = engine.revision;
+        engine.reset_latest();
+        engine.latest = Latest::Checking;
+        engine.receive_latest(previous, "fixture/old".into(), Ok("v0.1.0".into()));
+        assert!(matches!(engine.latest, Latest::Checking));
+        engine.receive_latest(
+            engine.revision,
+            "fixture/current".into(),
+            Ok("v0.2.0".into()),
+        );
+        assert!(matches!(engine.latest, Latest::Available { repo, tag }
+            if repo == "fixture/current" && tag == "v0.2.0"));
     }
 }

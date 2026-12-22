@@ -234,6 +234,45 @@ pub(super) fn heading(text: impl Into<String>, size: f32) -> RichText {
     RichText::new(text).font(FontId::new(size, heading_family()))
 }
 
+pub(super) fn one_line(ui: &mut Ui, text: RichText, full: &str) {
+    ui.add(egui::Label::new(text).truncate())
+        .on_hover_text(full);
+}
+
+pub(super) fn reveal_focus(response: &egui::Response) {
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
+}
+
+pub(super) fn selectable_note(ui: &mut Ui, id: impl std::hash::Hash, mut text: &str, color: Color) {
+    let response = ui.add(
+        egui::TextEdit::multiline(&mut text)
+            .id_salt(id)
+            .frame(false)
+            .desired_rows(1)
+            .desired_width(ui.available_width())
+            .margin(egui::Margin::ZERO)
+            .text_color(color),
+    );
+    Palette::of(ui).focus_ring(ui, &response);
+    reveal_focus(&response);
+}
+
+/// A selectable path must not become a paragraph in a fixed-width header.
+pub(super) fn path_line(ui: &mut Ui, id: Id, mut path: &str) -> egui::Response {
+    let response = ui.add(
+        egui::TextEdit::singleline(&mut path)
+            .id(id)
+            .font(egui::TextStyle::Monospace)
+            .margin(egui::Margin::symmetric(5, 2))
+            .desired_width((ui.available_width() - 12.0).max(0.0)),
+    );
+    Palette::of(ui).focus_ring(ui, &response);
+    reveal_focus(&response);
+    response
+}
+
 const TABS: [Tab; 5] = [
     Tab::Dashboard,
     Tab::Engine,

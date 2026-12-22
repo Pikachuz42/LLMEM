@@ -42,6 +42,13 @@ impl Transfer {
         self.result.is_none()
     }
 
+    pub fn failure(&self) -> Option<&str> {
+        match self.result.as_ref()?.as_ref().err()? {
+            PackInstallError::ChecksumMismatch => Some("Checksum mismatch · No file published"),
+            PackInstallError::Blocked(e) | PackInstallError::Failed(e) => Some(e),
+        }
+    }
+
     pub fn receive(&mut self, event: Event) {
         match event {
             Event::Progress(PackProgress::Bytes(bytes, total), time) => {
@@ -98,8 +105,13 @@ impl Transfer {
         };
         ui.add(egui::Label::new(RichText::new(&self.name).strong()).truncate())
             .on_hover_text(&self.name);
+        if self.failure().is_some() {
+            super::shell::one_line(ui, RichText::new(&status).color(color), &status);
+        }
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(status).color(color));
+            if self.failure().is_none() {
+                ui.label(RichText::new(status).color(color));
+            }
             ui.label(RichText::new(format!("{} / {} bytes", self.bytes, self.total)).weak());
             if let Some(rate) = self.rate.filter(|_| self.running() && !self.verifying) {
                 ui.label(RichText::new(format!("{}/s", size_label(rate))).weak());

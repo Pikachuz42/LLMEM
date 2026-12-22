@@ -6,6 +6,7 @@ use std::path::Path;
 
 pub(super) struct Inventory {
     source: (String, String),
+    selected: Option<String>,
     rows: Vec<Pack>,
 }
 
@@ -17,13 +18,13 @@ struct Pack {
     selected: bool,
 }
 
-fn source(cfg: &super::Value) -> (String, String) {
+pub(super) fn source(cfg: &super::Value) -> (String, String) {
     (config::s(cfg, "models_dir"), config::s(cfg, "model_pack"))
 }
 
 pub(super) fn scan(cfg: &super::Value) -> Inventory {
     let source = source(cfg);
-    let canonical = |path: &Path| super::server::desktop_pack_path(&path.canonicalize().ok()?);
+    let canonical = |path: &Path| super::server::resolve_desktop_pack(path).ok();
     let selected = config::model_path(cfg)
         .ok()
         .and_then(|path| canonical(&path));
@@ -50,10 +51,14 @@ pub(super) fn scan(cfg: &super::Value) -> Inventory {
         }));
         rows.sort_by(|a, b| a.name.cmp(&b.name));
     }
-    Inventory { source, rows }
+    Inventory {
+        source,
+        selected,
+        rows,
+    }
 }
 
-fn same_pack(a: Option<&str>, b: Option<&str>) -> bool {
+pub(super) fn same_pack(a: Option<&str>, b: Option<&str>) -> bool {
     a.zip(b).is_some_and(|(a, b)| {
         if cfg!(windows) {
             a.eq_ignore_ascii_case(b)
@@ -137,10 +142,19 @@ impl Library {
 }
 
 impl App {
-    fn pack_inventory(&self) -> Option<&[Pack]> {
+    fn current_packs(&self) -> Option<&Inventory> {
         self.installed
             .as_ref()
             .filter(|inventory| inventory.source == source(&self.cfg))
+    }
+
+    pub(super) fn selected_pack(&self) -> Option<Option<&str>> {
+        self.current_packs()
+            .map(|inventory| inventory.selected.as_deref())
+    }
+
+    fn pack_inventory(&self) -> Option<&[Pack]> {
+        self.current_packs()
             .map(|inventory| inventory.rows.as_slice())
     }
 

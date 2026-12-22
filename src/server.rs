@@ -626,10 +626,14 @@ impl DesktopTarget {
                 host: host("host", "0.0.0.0"),
                 port: port("port"),
             },
-            web: (!server["web-port"].is_null()).then(|| DesktopBinding {
-                host: host("web-host", "127.0.0.1"),
-                port: port("web-port"),
-            }),
+            // Explicit zero means the shared API, as in config::web. Other
+            // invalid values remain an invalid split binding, not a fallback.
+            web: (!server["web-port"].is_null() && server["web-port"].as_u64() != Some(0)).then(
+                || DesktopBinding {
+                    host: host("web-host", "127.0.0.1"),
+                    port: port("web-port"),
+                },
+            ),
         }
     }
 
@@ -655,6 +659,8 @@ struct DesktopLaunch {
     timeout_secs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     default_spawn_router_mtime: Option<std::time::SystemTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_spawn_router_hash: Option<[u8; 32]>,
 }
 
 impl State {
@@ -777,7 +783,8 @@ pub(crate) struct DesktopOwner {
 impl DesktopOwner {
     pub fn replay_known(&self, run: Option<&DesktopRun>) -> bool {
         run.is_some_and(|r| r.launch == self.launch)
-            || self.launch.default_spawn_router_mtime.is_some()
+            || (self.launch.default_spawn_router_mtime.is_some()
+                && self.launch.default_spawn_router_hash.is_some())
     }
 }
 
@@ -837,23 +844,41 @@ pub(crate) fn desktop_observe(
     selected: &DesktopTarget,
 ) -> (DesktopTarget, DesktopSnapshot) {
     let record = read_desktop_state(path);
-    let target = record
-        .as_ref()
-        .ok()
-        .and_then(State::desktop_target)
-        .unwrap_or_else(|| selected.clone());
-    let watched = observe_target(path, &target, record.as_ref().ok());
-    // A launch/stop occurring during the request supersedes its response, even on the same port.
-    let snapshot = if read_desktop_state(path) == record {
-        watched
-    } else {
-        DesktopSnapshot {
-            phase: DesktopPhase::Unavailable,
-            reason: Some("The launch changed during the check.".into()),
-            ..Default::default()
+    let state = record.as_ref().ok();
+    // The selected target is the configured or already pinned address. A legacy
+    // or dead record can still block Start, but cannot redirect observation.
+    let alternate = state.and_then(|state| {
+        let target = &state.launch.as_ref()?.target;
+        if target == selected {
+            return None;
         }
-    };
-    (target, snapshot)
+        let launch = state.desktop_launch(path, target)?;
+        target
+            .api
+            .candidates(&sys::desktop_ips())
+            .into_iter()
+            .any(|addr| launch.identity.serves(addr))
+            .then_some(target)
+    });
+    let (target, watched) = alternate
+        .and_then(|target| {
+            let watched = observe_target(path, target, state);
+            watched.owner.is_some().then_some((target, watched))
+        })
+        .unwrap_or_else(|| (selected, observe_target(path, selected, state)));
+    // A launch/stop occurring during the request supersedes its response, even on the same port.
+    if read_desktop_state(path) == record {
+        (target.clone(), watched)
+    } else {
+        (
+            selected.clone(),
+            DesktopSnapshot {
+                phase: DesktopPhase::Unavailable,
+                reason: Some("The launch changed during the check.".into()),
+                ..Default::default()
+            },
+        )
+    }
 }
 
 fn observe_target(path: &Path, target: &DesktopTarget, state: Option<&State>) -> DesktopSnapshot {
@@ -1069,19 +1094,17 @@ pub(crate) fn desktop_start(cfg: &Value, seen: &DesktopTarget) -> Result<Desktop
     launch_recipe(DesktopRecipe::from_config(cfg)?, seen, &path)
 }
 
-pub(crate) fn desktop_restart(cfg: &Value, owner: &DesktopOwner) -> Result<DesktopRun, String> {
+pub(crate) fn desktop_restart(
+    owner: &DesktopOwner,
+    remembered: Option<DesktopRun>,
+) -> Result<DesktopRun, String> {
     let path = config::state_path();
     let _lock = desktop_lock(&path)?;
-    let recipe = DesktopRecipe::from_config(cfg)?;
-    if DesktopTarget::from_router(&recipe.router["server"]) != owner.launch.target
-        || recipe.pack()? != owner.launch.pack
-        || recipe.binary != owner.launch.identity.executable
-    {
-        return Err(
-            "Saved launch changes are pending. Stop and start separately to use them.".into(),
-        );
-    }
-    stop_desktop(&path, owner)?;
+    let recipe = live_recipe(&path, owner, remembered)?;
+    stop_desktop_if(&path, owner, || {
+        recipe.validate_paths()?;
+        check_replacement_bindings(&owner.launch.target, owner)
+    })?;
     launch_recipe(recipe, &owner.launch.target, &path)
 }
 
@@ -1276,7 +1299,7 @@ fn resolve_desktop_engine(path: &Path) -> Result<(PathBuf, PathBuf), String> {
     Ok((dir, binary))
 }
 
-fn resolve_desktop_pack(model: &Path) -> Result<String, String> {
+pub(crate) fn resolve_desktop_pack(model: &Path) -> Result<String, String> {
     if !model.is_file() {
         return Err(format!("Model pack not found: {}", model.display()));
     }
@@ -1321,6 +1344,10 @@ pub(crate) struct DesktopRun {
 }
 
 impl DesktopRun {
+    pub fn target(&self) -> &DesktopTarget {
+        &self.launch.target
+    }
+
     pub fn matches(&self, snapshot: &DesktopSnapshot) -> bool {
         snapshot
             .owner
@@ -1331,6 +1358,11 @@ impl DesktopRun {
     pub fn timeout(&self) -> Duration {
         Duration::from_secs(self.launch.timeout_secs)
     }
+}
+
+fn router_hash(bytes: &[u8]) -> [u8; 32] {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(bytes).into()
 }
 
 fn launch_recipe(
@@ -1344,11 +1376,9 @@ fn launch_recipe(
     ensure_idle(state_path, seen, &target)?;
     let router_path = std::path::absolute(config::serve_config_path())
         .map_err(|e| format!("Cannot resolve the Basalt launch path: {e}"))?;
-    std::fs::write(
-        &router_path,
-        serde_json::to_string_pretty(&recipe.router).unwrap(),
-    )
-    .map_err(|e| format!("Cannot write {}: {e}", router_path.display()))?;
+    let router = serde_json::to_vec_pretty(&recipe.router).unwrap();
+    std::fs::write(&router_path, &router)
+        .map_err(|e| format!("Cannot write {}: {e}", router_path.display()))?;
     let default_spawn_router_mtime = (recipe.options["env"].as_object().is_none_or(Map::is_empty)
         && recipe.options["extra_args"]
             .as_array()
@@ -1376,6 +1406,7 @@ fn launch_recipe(
             started_secs: unix_seconds(),
             timeout_secs: recipe.timeout_secs,
             default_spawn_router_mtime,
+            default_spawn_router_hash: default_spawn_router_mtime.map(|_| router_hash(&router)),
         };
         save_state(&State {
             pid: Some(child.id()),
@@ -1534,7 +1565,22 @@ pub(crate) enum DesktopSelection {
 pub(crate) struct DesktopRestore {
     recipe: DesktopRecipe,
     pub selection: DesktopSelection,
-    pub model: String,
+    pub model: Option<String>,
+}
+
+impl DesktopRestore {
+    pub fn name(&self) -> &str {
+        if let Some(model) = self.model.as_deref() {
+            return model;
+        }
+        let (path, fallback) = match &self.selection {
+            DesktopSelection::Pack(path) => (path, "previous pack"),
+            DesktopSelection::Engine(path) => (path, "previous engine"),
+        };
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(fallback)
+    }
 }
 
 fn live_recipe(
@@ -1547,16 +1593,25 @@ fn live_recipe(
         return Err("Launch ownership changed; no process was stopped.".into());
     }
     let router_path = path.with_file_name("serve.json");
-    let file = File::open(&router_path).map_err(|e| format!("Cannot read the live router: {e}"))?;
+    let mut file =
+        File::open(&router_path).map_err(|e| format!("Cannot read the live router: {e}"))?;
     let mtime = file.metadata().ok().and_then(|m| m.modified().ok());
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| format!("Cannot read the live router: {e}"))?;
     let router: Value =
-        serde_json::from_reader(file).map_err(|e| format!("Cannot read the live router: {e}"))?;
-    if let Some(run) =
-        remembered.filter(|run| run.launch == owner.launch && run.recipe.router == router)
-    {
-        return Ok(run.recipe);
+        serde_json::from_slice(&bytes).map_err(|e| format!("Cannot read the live router: {e}"))?;
+    if let Some(run) = remembered.filter(|run| run.launch == owner.launch) {
+        return if run.recipe.router == router {
+            Ok(run.recipe)
+        } else {
+            Err("The live router changed. No process was stopped.".into())
+        };
     }
-    if mtime.is_none() || mtime != owner.launch.default_spawn_router_mtime {
+    if mtime.is_none()
+        || mtime != owner.launch.default_spawn_router_mtime
+        || owner.launch.default_spawn_router_hash != Some(router_hash(&bytes))
+    {
         return Err(
             "The live launch options are unknown. Only a next-start selection is safe.".into(),
         );
@@ -1575,6 +1630,7 @@ pub(crate) fn desktop_switch(
     remembered: Option<DesktopRun>,
     change: &DesktopSelection,
     confirmed_model: Option<&str>,
+    check_config: impl FnOnce() -> Result<(), String>,
     save_selection: impl FnOnce() -> Result<(), String>,
 ) -> (Option<DesktopRestore>, Result<DesktopRun, String>) {
     desktop_switch_at(
@@ -1583,6 +1639,7 @@ pub(crate) fn desktop_switch(
         remembered,
         change,
         confirmed_model,
+        check_config,
         save_selection,
     )
 }
@@ -1593,6 +1650,7 @@ fn desktop_switch_at(
     remembered: Option<DesktopRun>,
     change: &DesktopSelection,
     confirmed_model: Option<&str>,
+    check_config: impl FnOnce() -> Result<(), String>,
     save_selection: impl FnOnce() -> Result<(), String>,
 ) -> (Option<DesktopRestore>, Result<DesktopRun, String>) {
     let mut restore = None;
@@ -1619,11 +1677,11 @@ fn desktop_switch_at(
                 "The live model changed since confirmation. No process was stopped.".into(),
             );
         }
-        stop_desktop(path, owner)?;
-        restore = health.model.map(|model| DesktopRestore {
+        stop_desktop_if(path, owner, check_config)?;
+        restore = Some(DesktopRestore {
             recipe: previous,
             selection: undo,
-            model,
+            model: health.model,
         });
         save_selection()?;
         launch_recipe(next, &owner.launch.target, path)
@@ -1819,6 +1877,50 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn dead_and_legacy_records_do_not_override_configured_external_api_or_web() {
+        let path = std::env::temp_dir().join("legacy-desktop-record.json");
+        let mut child = Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        let mut got = Vec::new();
+        for same_port in [false, true] {
+            let api = TcpListener::bind("127.0.0.1:0").unwrap();
+            let web = TcpListener::bind("127.0.0.1:0").unwrap();
+            let api_addr = api.local_addr().unwrap();
+            let web_addr = web.local_addr().unwrap();
+            let unused = TcpListener::bind("127.0.0.1:0").unwrap();
+            let recorded = if same_port {
+                api_addr.port()
+            } else {
+                unused.local_addr().unwrap().port()
+            };
+            let text = json!({"pid":pid,"port":recorded,"host":"127.0.0.1"}).to_string();
+            std::fs::write(&path, &text).unwrap();
+            let selected = DesktopTarget::from_config(
+                &json!({"host":"127.0.0.1","port":api_addr.port(),"web":{"port":web_addr.port()}}),
+            );
+            let api_job = local_http(
+                api.try_clone().unwrap(),
+                r#"{"loaded":true,"model":"fixture"}"#,
+            );
+            let web_job = local_http(web.try_clone().unwrap(), "synthetic web");
+            let (observed, snap) = desktop_observe(&path, &selected);
+            assert!(!snap.can_start && snap.owner.is_none());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+            got.push((
+                observed == selected,
+                snap.phase,
+                snap.apis == [(api_addr, format!("http://{api_addr}/v1"))],
+                snap.web == Some(format!("http://{web_addr}/")),
+            ));
+            api_job.join().unwrap();
+            web_job.join().unwrap();
+        }
+        assert_eq!(got, [(true, DesktopPhase::Ready, true, true); 2]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn desktop_worker_refuses_missing_reused_mismatched_and_lost_ownership() {
         let root = std::env::temp_dir().join(format!("desktop-owner-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
@@ -1841,6 +1943,7 @@ mod tests {
             started_secs: unix_seconds(),
             timeout_secs: 60,
             default_spawn_router_mtime: None,
+            default_spawn_router_hash: None,
         };
         let owner = DesktopOwner {
             launch: launch.clone(),
@@ -1918,6 +2021,7 @@ mod tests {
             default_spawn_router_mtime: Some(
                 std::fs::metadata(&router).unwrap().modified().unwrap(),
             ),
+            default_spawn_router_hash: Some(router_hash(&std::fs::read(&router).unwrap())),
         };
         let state = json!(State {
             pid: Some(launch.identity.pid),
@@ -1971,6 +2075,7 @@ mod tests {
                 None,
                 &DesktopSelection::Pack(b.clone()),
                 Some("alpha"),
+                || Ok(()),
                 || panic!("a refused stop must not commit a selection or launch a child"),
             );
             worker.join().unwrap();
@@ -1982,6 +2087,95 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reopened_desktop_recipe_refuses_a_changed_router_with_the_same_mtime() {
+        let root = std::env::temp_dir().join("desktop-replay-router");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.join("bin")).unwrap();
+        let identity = sys::ProcessIdentity::read(std::process::id()).unwrap();
+        std::os::unix::fs::symlink(&identity.executable, sys::engine_binary(&root)).unwrap();
+        let pack = root.join("alpha.basalt");
+        std::fs::write(&pack, b"fixture").unwrap();
+        let cfg = json!({"host":"127.0.0.1", "port":8123, "engine_dir":root,
+                         "model_pack":pack, "engine_args":{"max-context":262144}});
+        let mut router = generate_serve_config(&cfg).unwrap();
+        let text = serde_json::to_vec_pretty(&router).unwrap();
+        let router_path = root.join("serve.json");
+        std::fs::write(&router_path, &text).unwrap();
+        let mtime = std::fs::metadata(&router_path).unwrap().modified().unwrap();
+        let launch = DesktopLaunch {
+            identity,
+            target: DesktopTarget::from_config(&cfg),
+            pack: desktop_pack_path(&pack).unwrap(),
+            started_secs: unix_seconds(),
+            timeout_secs: 5,
+            default_spawn_router_mtime: Some(mtime),
+            default_spawn_router_hash: Some(router_hash(&text)),
+        };
+        let path = root.join("server.json");
+        std::fs::write(
+            &path,
+            json!(State {
+                pid: Some(launch.identity.pid),
+                port: Some(8123),
+                host: Some("127.0.0.1".into()),
+                engine_dir: Some(root.to_str().unwrap().into()),
+                serve_config: Some(router_path.to_str().unwrap().into()),
+                launch: Some(launch.clone()),
+                ..Default::default()
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let owner = DesktopOwner {
+            launch,
+            peer: "127.0.0.1:8123".parse().unwrap(),
+        };
+        let remembered = DesktopRun {
+            recipe: live_recipe(&path, &owner, None).unwrap(),
+            launch: owner.launch.clone(),
+        };
+        assert!(remembered.recipe.options.is_null());
+        assert_eq!(remembered.recipe.router["models"][0]["max-context"], 262144);
+        router["models"][0]["max-context"] = json!(8192);
+        std::fs::write(&router_path, serde_json::to_vec_pretty(&router).unwrap()).unwrap();
+        File::options()
+            .write(true)
+            .open(&router_path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(&router_path).unwrap().modified().unwrap(),
+            mtime
+        );
+        assert!(live_recipe(&path, &owner, None).is_err());
+        assert!(live_recipe(&path, &owner, Some(remembered)).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restore_identity_uses_the_exact_prior_selection_if_health_has_no_alias() {
+        let recipe = DesktopRecipe {
+            dir: PathBuf::from("fixture/v0.1.0"),
+            binary: PathBuf::from("fixture/v0.1.0/bin/basalt"),
+            router: json!({"models":[{"model":"fixture/alpha.basalt","alias":"not-confirmed-live"}]}),
+            options: Value::Null,
+            timeout_secs: 5,
+        };
+        let mut restore = DesktopRestore {
+            selection: DesktopSelection::Pack(PathBuf::from(recipe.pack().unwrap())),
+            recipe,
+            model: None,
+        };
+        assert_eq!(restore.name(), "alpha.basalt");
+        restore.selection = DesktopSelection::Engine(restore.recipe.dir.clone());
+        assert_eq!(restore.name(), "v0.1.0");
+        restore.model = Some("confirmed-live".into());
+        assert_eq!(restore.name(), "confirmed-live");
     }
 
     #[test]

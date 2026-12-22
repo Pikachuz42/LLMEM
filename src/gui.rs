@@ -22,6 +22,8 @@ mod live;
 mod logs;
 mod paths;
 mod removal;
+#[cfg(test)]
+mod review_regressions;
 mod saved;
 mod settings;
 mod shell;
@@ -54,8 +56,8 @@ enum Msg {
     ApplyReview(Box<Result<dialog::Prompt<settings::Confirm>, String>>),
     LogTail(Vec<String>),
     Versions(engine::Inventory),
-    Installed(library::Inventory),
-    Latest(u64, Result<String, String>),
+    Installed(u64, library::Inventory),
+    Latest(u64, String, Result<String, String>),
     RunningVersion(Box<server::DesktopOwner>, Option<String>),
     Remote(u64, Result<Vec<models::RepoEntry>, String>),
     DownloadReview(Result<dialog::Prompt<transfer::Review>, String>),
@@ -75,7 +77,10 @@ enum ProcessAction {
 enum Action {
     Process(ProcessAction),
     OpenUrl(String),
-    Upgrade(Option<String>),
+    Upgrade {
+        repo: String,
+        tag: String,
+    },
     CheckLatest,
     UseEngine(String, String, egui::Id),
     FetchRemote,
@@ -95,7 +100,7 @@ enum Action {
 
 pub struct App {
     cfg_path: PathBuf,
-    shared: Arc<Mutex<Value>>,
+    shared: Arc<Mutex<(Value, u64)>>,
     cfg: Value,
     cfg_exists: bool,
     cfg_error: Option<String>,
@@ -116,6 +121,7 @@ pub struct App {
     logs: logs::Logs,
     form: settings::Form,
     installed: Option<library::Inventory>,
+    pack_revision: u64,
     engine: engine::Engine,
     library: library::Library,
     download_review: Option<dialog::Prompt<transfer::Review>>,
@@ -160,7 +166,7 @@ impl App {
             Ok(None) => (config::default_config(), false, None),
             Err(e) => (config::default_config(), false, Some(e)),
         };
-        let shared = Arc::new(Mutex::new(cfg.clone()));
+        let shared = Arc::new(Mutex::new((cfg.clone(), 0)));
         let (tx, rx) = channel();
 
         // Disk and GPU telemetry must not delay the health observation or the UI.
@@ -168,14 +174,14 @@ impl App {
             let tx = tx.clone();
             let shared = shared.clone();
             std::thread::spawn(move || loop {
-                let cfg = shared.lock().map(|g| g.clone()).unwrap_or_default();
+                let (cfg, revision) = shared.lock().map(|g| g.clone()).unwrap_or_default();
                 if tx
                     .send(Msg::LogTail(server::tail_file(&config::log_path(), 400)))
                     .is_err()
                 {
                     break;
                 }
-                let _ = tx.send(Msg::Installed(library::scan(&cfg)));
+                let _ = tx.send(Msg::Installed(revision, library::scan(&cfg)));
                 let _ = tx.send(Msg::Versions(engine::scan(&cfg)));
                 std::thread::sleep(Duration::from_secs(2));
             });
@@ -219,6 +225,7 @@ impl App {
             logs,
             form: settings::Form::default(),
             installed: None,
+            pack_revision: 0,
             engine: engine::Engine::default(),
             library: library::Library::default(),
             download_review: None,
@@ -351,6 +358,7 @@ impl App {
             return;
         }
         let path = self.cfg_path.clone();
+        let remembered = self.active_run.clone();
         let label = match action {
             ProcessAction::Start => "Launching Basalt",
             ProcessAction::Stop => "Stopping Basalt",
@@ -366,10 +374,9 @@ impl App {
         self.start_job(label, move |tx| {
             let run = match action {
                 ProcessAction::Start => server::desktop_start(&saved::load(&path)?, &target)?,
-                ProcessAction::Restart => server::desktop_restart(
-                    &saved::load(&path)?,
-                    &owner.ok_or("No verified owner")?,
-                )?,
+                ProcessAction::Restart => {
+                    server::desktop_restart(&owner.ok_or("No verified owner")?, remembered)?
+                }
                 ProcessAction::Stop => {
                     server::desktop_stop(&owner.ok_or("No verified owner")?)?;
                     return Ok("Basalt stopped".into());
@@ -405,10 +412,10 @@ impl App {
                     });
                 }
             }
-            Action::Upgrade(version) => {
+            Action::Upgrade { repo, tag } => {
                 let cfg_path = self.cfg_path.clone();
                 self.start_job("Installing engine", move |tx| {
-                    let cfg = saved::load(&cfg_path)?;
+                    let cfg = engine::reviewed_release_config(&cfg_path, &repo)?;
                     let lt = tx.clone();
                     let mut log = move |s: &str| {
                         let _ = lt.send(Msg::Log(s.to_string()));
@@ -417,12 +424,8 @@ impl App {
                     let mut prog = move |d, t| {
                         let _ = pt.send(Msg::Progress(d, t));
                     };
-                    let (info, _) = upgrade::install_desktop_release(
-                        &cfg,
-                        version.as_deref(),
-                        &mut log,
-                        &mut prog,
-                    )?;
+                    let (info, _) =
+                        upgrade::install_desktop_release(&cfg, Some(&tag), &mut log, &mut prog)?;
                     let vs = info
                         .version
                         .map(releases::version_str)
@@ -491,6 +494,14 @@ impl App {
                     self.polling = false;
                     let now = Instant::now();
                     self.live.accept(*observed, now);
+                    if let Some(error) = self
+                        .live
+                        .view(now)
+                        .snapshot
+                        .and_then(|s| s.health.as_ref()?.error.as_ref())
+                    {
+                        self.logs.diagnostic(error.clone());
+                    }
                     if self.live.retarget_if_idle(&self.cfg, now) {
                         self.next_poll = now;
                     }
@@ -523,12 +534,20 @@ impl App {
                         }
                     }
                 }
-                Msg::Launched(run) => self.active_run = Some(*run),
+                Msg::Launched(run) => self.remember_launch(*run),
                 Msg::Attempt(attempt) => self.receive_attempt(*attempt),
                 Msg::LogTail(lines) => self.logs.receive(lines),
                 Msg::Versions(rows) => self.engine.inventory = Some(rows),
-                Msg::Installed(packs) => self.installed = Some(packs),
-                Msg::Latest(revision, res) => self.engine.receive_latest(revision, res),
+                Msg::Installed(revision, packs) => {
+                    if revision == self.pack_revision {
+                        self.installed = Some(packs);
+                    }
+                }
+                Msg::Latest(revision, repo, res) => {
+                    if repo == engine::release_repo(&self.cfg) {
+                        self.engine.receive_latest(revision, repo, res);
+                    }
+                }
                 Msg::RunningVersion(owner, res) => self.engine.receive_running(*owner, res),
                 Msg::Remote(request, res) => self.library.receive(request, res),
                 Msg::DownloadReview(result) => {
@@ -550,6 +569,9 @@ impl App {
                         transfer.receive(event);
                         if !transfer.running() {
                             self.busy = None;
+                            if let Some(error) = transfer.failure() {
+                                self.logs.diagnostic(error.into());
+                            }
                         }
                     }
                 }
@@ -557,18 +579,27 @@ impl App {
         }
     }
 
+    fn remember_launch(&mut self, run: server::DesktopRun) {
+        self.live.follow_launch(run.target());
+        self.active_run = Some(run);
+    }
+
     fn saved(&mut self, cfg: Value, drafts: &[(&str, String)]) {
-        if self.cfg.get("github_repo") != cfg.get("github_repo") {
+        if engine::release_repo(&self.cfg) != engine::release_repo(&cfg) {
             self.engine.reset_latest();
         }
         if self.cfg.get("hf_author") != cfg.get("hf_author") {
             self.library.reset();
         }
+        if library::source(&self.cfg) != library::source(&cfg) {
+            self.pack_revision += 1;
+            self.installed = None;
+        }
         let previous = self.cfg_exists.then(|| self.cfg.clone());
         self.sync_clean_fields(previous.as_ref(), &cfg, drafts);
         self.cfg = cfg;
         if let Ok(mut shared) = self.shared.lock() {
-            *shared = self.cfg.clone();
+            *shared = (self.cfg.clone(), self.pack_revision);
         }
         if !self.cfg_exists {
             self.cfg_exists = true;
@@ -629,6 +660,9 @@ impl App {
             self.draw_transition(ui);
             if let Some(job) = &self.transfer {
                 job.draw(ui);
+                if job.failure().is_some() && self.tab != Tab::Logs {
+                    settings::logs_link(ui, &mut self.tab);
+                }
                 if job.running() || self.process_job.is_some() {
                     return;
                 }
@@ -665,16 +699,10 @@ impl App {
                     _ => (String::new(), egui::Color32::GRAY),
                 };
                 if !msg.is_empty() {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(egui::RichText::new(msg).color(col));
-                        if !ok {
-                            let logs = ui.link("View logs");
-                            shell::Palette::of(ui).focus_ring(ui, &logs);
-                            if logs.clicked() {
-                                self.tab = Tab::Logs;
-                            }
-                        }
-                    });
+                    shell::one_line(ui, egui::RichText::new(&msg).color(col), &msg);
+                    if !ok {
+                        settings::logs_link(ui, &mut self.tab);
+                    }
                 }
             }
             if self.busy.is_some() {
@@ -725,15 +753,20 @@ impl App {
     }
 }
 
-/// Canonical path without the Windows verbatim prefix (\\?\), for display and config values.
-fn show_path(p: &std::path::Path) -> String {
-    let real = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let s = real.to_string_lossy().to_string();
-    let stripped = s.strip_prefix("\\\\?\\").unwrap_or(&s).to_string();
-    if cfg!(windows) {
-        stripped.replace('/', "\\")
-    } else {
-        stripped
+/// Drops a verbatim prefix only where the result stays absolute. For display,
+/// comparison and the saved engine_dir; selection keeps the canonical PathBuf.
+fn windows_display_path(path: &str) -> String {
+    let path = path.replace('/', "\\");
+    match path.strip_prefix(r"\\?\") {
+        Some(rest)
+            if rest
+                .get(..4)
+                .is_some_and(|s| s.eq_ignore_ascii_case("UNC\\")) =>
+        {
+            format!(r"\\{}", &rest[4..])
+        }
+        Some(rest) if rest.as_bytes().get(1..3) == Some(b":\\") => rest.to_owned(),
+        _ => path,
     }
 }
 
@@ -1250,7 +1283,10 @@ mod tests {
         assert_eq!(view.badge(), "Ready · External");
         assert_eq!(view.model(), "alpha");
         assert_eq!(view.apis()[0].1, "http://127.0.0.1:8123/v1");
-        assert_eq!(view.pending_pack(&saved).as_deref(), Some("beta.basalt"));
+        assert_eq!(
+            view.pending_pack(&saved, None).as_deref(),
+            Some("beta.basalt")
+        );
         assert_ne!(view.target.api, DesktopTarget::from_config(&saved).api);
     }
 

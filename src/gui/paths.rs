@@ -252,14 +252,16 @@ impl Picker {
             let p = Palette::of(ui);
             ui.set_width((ctx.screen_rect().width() - 64.0).min(500.0));
             ui.heading(format!("Browse · {}", self.field.label()));
-            if let Some(listing) = &self.listing {
-                super::library::exact_label(
+            let path = if let Some(listing) = &self.listing {
+                Some(super::shell::path_line(
                     ui,
-                    RichText::new(listing.at.to_string_lossy()).monospace(),
-                );
+                    Id::new("browse-path"),
+                    &listing.at.to_string_lossy(),
+                ))
             } else {
                 ui.label("Reading directory…");
-            }
+                None
+            };
             let parent = self.listing.as_ref().and_then(|l| l.at.parent());
             let up = action_button(
                 ui,
@@ -371,7 +373,10 @@ impl Picker {
                     )
                 })
                 .inner;
-            dialog::cycle_focus(ui, &[&back, &up, &list, &accept], false);
+            let mut focus = vec![&back, &up, &list];
+            focus.extend(path.as_ref());
+            focus.push(&accept);
+            dialog::cycle_focus(ui, &focus, false);
             cancel = back.clicked();
             if accept.clicked() {
                 picked = choice.map(str::to_owned);

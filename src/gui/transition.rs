@@ -140,13 +140,17 @@ impl App {
         let description = format!("Switch to {}", choice.label);
         self.begin_transition(description.clone());
         std::thread::spawn(move || {
-            let (restore, result) = match saved::load(&path) {
-                Ok(_) => server::desktop_switch(
+            let (restore, result) = match saved::versioned(&path) {
+                Ok((_, revision)) => server::desktop_switch(
                     &owner,
                     remembered,
                     &choice.selection,
                     choice.confirmed_model.as_deref(),
-                    || saved::select(&tx, &path, &choice.selection),
+                    || {
+                        saved::preflight(&path)?;
+                        saved::verify(&path, revision)
+                    },
+                    || saved::select_checked(&tx, &path, &choice.selection, Some(revision)),
                 ),
                 Err(error) => (None, Err(error)),
             };
@@ -174,7 +178,7 @@ impl App {
         let restore = restore.clone();
         let path = self.cfg_path.clone();
         let tx = self.tx.clone();
-        let description = format!("Restore {}", restore.model);
+        let description = format!("Restore {}", restore.name());
         self.begin_transition(description.clone());
         std::thread::spawn(move || {
             let result = server::desktop_restore(&restore, &seen, || {
@@ -182,7 +186,7 @@ impl App {
             });
             let _ = tx.send(Msg::Attempt(Box::new(Attempt {
                 description,
-                expected_model: Some(restore.model.clone()),
+                expected_model: restore.model.clone(),
                 restore: Some(restore),
                 result,
             })));
@@ -212,7 +216,7 @@ impl App {
         self.next_poll = Instant::now();
         match result {
             Ok(run) => {
-                self.active_run = Some(run);
+                self.remember_launch(run);
                 self.transition = Some(Transition::Waiting {
                     description,
                     expected_model,
@@ -290,26 +294,34 @@ impl App {
         };
         let p = shell::Palette::of(ui);
         let mut restore_now = false;
-        ui.horizontal_wrapped(|ui| match transition {
+        match transition {
             Transition::Working(s) | Transition::Waiting { description: s, .. } => {
-                ui.spinner();
-                ui.label(format!("{s} · Waiting for live health"));
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    let text = format!("Waiting for live health · {s}");
+                    shell::one_line(ui, egui::RichText::new(&text), &text);
+                });
             }
-            Transition::Ready(s) => { ui.label(egui::RichText::new(s).color(p.ready)); }
+            Transition::Ready(s) => shell::one_line(ui, egui::RichText::new(s).color(p.ready), s),
             Transition::Failed(error, restore) => {
-                ui.label(egui::RichText::new(error).color(p.danger));
-                let logs = ui.link("View logs");
-                p.focus_ring(ui, &logs);
-                if logs.clicked() { self.tab = Tab::Logs; }
-                if let Some(restore) = restore {
-                    let enabled = self.busy.is_none() && self.live.view(Instant::now()).snapshot.is_some_and(|s| s.can_start);
-                    let label = format!("Restore {}", restore.model);
-                    restore_now = action_button(ui, &label, &label, enabled, p.action, 0.0)
-                        .on_disabled_hover_text("Wait for Basalt to exit or stop the verified process before restoring.")
-                        .clicked();
-                }
+                shell::one_line(ui, egui::RichText::new(error).color(p.danger), error);
+                ui.horizontal_wrapped(|ui| {
+                    let logs = ui.link("View logs");
+                    p.focus_ring(ui, &logs);
+                    if logs.clicked() { self.tab = Tab::Logs; }
+                    if let Some(restore) = restore {
+                        let enabled = self.busy.is_none() && self.live.view(Instant::now()).snapshot.is_some_and(|s| s.can_start);
+                        let name = restore.name();
+                        let full = format!("Restore {name}");
+                        let label = if name.chars().count() <= 22 { full.as_str() } else { "Restore previous launch" };
+                        restore_now = action_button(ui, label, &full, enabled, p.action, 0.0)
+                            .on_hover_text(&full)
+                            .on_disabled_hover_text("Wait for Basalt to exit or stop the verified process before restoring.")
+                            .clicked();
+                    }
+                });
             }
-        });
+        }
         if restore_now {
             self.restore_previous();
         }

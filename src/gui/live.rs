@@ -40,6 +40,11 @@ impl Live {
         self.watch.clone()
     }
 
+    pub fn follow_launch(&mut self, target: &DesktopTarget) {
+        self.watch.selected = target.clone();
+        self.invalidate();
+    }
+
     pub fn invalidate(&mut self) {
         self.watch.generation += 1;
         self.last = None;
@@ -162,10 +167,12 @@ impl<'a> View<'a> {
             .map_or(&[], |s| s.apis.as_slice())
     }
 
-    pub fn pending_pack(&self, cfg: &Value) -> Option<String> {
+    pub fn pending_pack(&self, cfg: &Value, selected: Option<Option<&str>>) -> Option<String> {
         let saved = config::s(cfg, "model_pack");
-        let saved_path = std::path::absolute(config::model_path(cfg).ok()?).ok()?;
         let launch = self.snapshot.and_then(|s| s.launch_pack.as_deref());
-        (launch != server::desktop_pack_path(&saved_path).as_deref()).then_some(saved)
+        if launch.is_some() && super::library::same_pack(launch, selected?) {
+            return None;
+        }
+        (!saved.is_empty()).then_some(saved)
     }
 }

@@ -24,6 +24,9 @@ impl Logs {
     }
 
     pub fn diagnostic(&mut self, error: String) {
+        if self.diagnostics.back() == Some(&error) {
+            return;
+        }
         if self.diagnostics.len() == 12 {
             self.diagnostics.pop_front();
         }
@@ -118,8 +121,13 @@ impl App {
                 .id_salt("log-diagnostics")
                 .show(ui, |ui| {
                     ScrollArea::vertical().max_height(88.0).show(ui, |ui| {
-                        for error in logs.diagnostics.iter().rev() {
-                            super::library::exact_label(ui, RichText::new(error).color(p.danger));
+                        for (i, error) in logs.diagnostics.iter().enumerate().rev() {
+                            super::shell::selectable_note(
+                                ui,
+                                ("log-diagnostic", i),
+                                error,
+                                p.danger,
+                            );
                         }
                     });
                 });

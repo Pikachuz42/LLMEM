@@ -93,20 +93,22 @@ impl App {
                         }
                         Phase::Ready => "No verified API address.",
                     };
-                    ui.label(RichText::new(line).color(p.muted));
+                    if matches!(view.phase, Phase::Unavailable | Phase::Failed) {
+                        shell::one_line(ui, RichText::new(line).color(p.muted), line);
+                    } else {
+                        ui.label(RichText::new(line).color(p.muted));
+                    }
                 }
 
                 let saved_target = DesktopTarget::from_config(&self.cfg);
-                let pack = view.pending_pack(&self.cfg);
+                let pack = view.pending_pack(&self.cfg, self.selected_pack());
                 let pending_api = *view.target != saved_target;
-                let engine = config_string(&self.cfg, "engine_dir");
+                let engine = super::config::s(&self.cfg, "engine_dir");
                 let engine_pending =
                     snapshot
                         .and_then(|s| s.engine_dir.as_deref())
                         .is_some_and(|path| {
-                            !engine.is_empty()
-                                && path.trim_start_matches(r"\\?\")
-                                    != engine.trim_start_matches(r"\\?\")
+                            !engine.is_empty() && !super::engine::same_dir(path, &engine)
                         });
                 if pack.is_some() || pending_api || engine_pending {
                     ui.add_space(8.0);
@@ -135,6 +137,16 @@ impl App {
                 }
 
                 ui.add_space(12.0);
+                let restart_ready = view.phase == Phase::Ready
+                    && !pending_api
+                    && !engine_pending
+                    && super::library::same_pack(
+                        snapshot.and_then(|s| s.launch_pack.as_deref()),
+                        self.selected_pack().flatten(),
+                    )
+                    && snapshot
+                        .and_then(|s| s.owner.as_ref())
+                        .is_some_and(|owner| owner.replay_known(self.active_run.as_ref()));
                 ui.horizontal_wrapped(|ui| {
                     let enabled = self.busy.is_none();
                     if let Some(web) = snapshot.and_then(|s| s.web.as_ref()) {
@@ -143,12 +155,7 @@ impl App {
                         }
                     }
                     if snapshot.is_some_and(|s| s.owner.is_some()) {
-                        let restart = enabled
-                            && !pending_api
-                            && pack.is_none()
-                            && !engine_pending
-                            && view.phase == Phase::Ready;
-                        if control(ui, p, "Restart", restart, p.text) {
+                        if control(ui, p, "Restart", enabled && restart_ready, p.text) {
                             actions.push(Action::Process(ProcessAction::Restart));
                         }
                         if control(ui, p, "Stop", enabled, p.danger) {
@@ -264,10 +271,6 @@ impl App {
                 }
             });
     }
-}
-
-fn config_string(cfg: &serde_json::Value, key: &str) -> String {
-    super::config::s(cfg, key)
 }
 
 fn fact(ui: &mut Ui, label: &str, value: &str) {
