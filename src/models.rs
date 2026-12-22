@@ -666,18 +666,12 @@ pub(crate) fn review_removal(
         .canonicalize()
         .map_err(|e| format!("Cannot locate the pack: {e}"))?;
     let root = Path::new(&root).canonicalize().map_err(|_| bad_path())?;
-    let same_path = crate::server::desktop_pack_path(&absolute)
-        .zip(crate::server::desktop_pack_path(&canonical))
-        .is_some_and(|(a, b)| {
-            if cfg!(windows) {
-                a.eq_ignore_ascii_case(&b)
-            } else {
-                a == b
-            }
-        });
-    if !same_path || canonical.parent() != Some(root.as_path()) {
+    if canonical.parent() != Some(root.as_path()) {
         return Err(bad_path());
     }
+    // Directory aliases are fine. As for install, check the original leaf
+    // without following links, not its spelling against the canonical path.
+    let (_, stamp) = open_pack(&absolute)?;
     if let Ok(queued) = config::model_path(cfg) {
         if norm(&queued) == norm(&canonical) {
             return Err("This pack is selected for next start.".into());
@@ -694,11 +688,10 @@ pub(crate) fn review_removal(
             return Err("This pack is in use by Basalt.".into());
         }
     }
-    let (_, stamp) = open_pack(&absolute)?;
     Ok(Removal {
         name: name.to_owned(),
         bytes: stamp.bytes,
-        path: absolute.clone(),
+        path: absolute,
         stamp,
     })
 }
@@ -1187,6 +1180,97 @@ mod tests {
         remove_reviewed(&queued, &cr, Some(&a)).unwrap();
         assert!(a.exists() && b.exists() && !c.exists());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn desktop_remove_allows_directory_aliases_without_unlocking_packs() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let root = temp_dir("desktop-remove-alias");
+        let models = root.join("models");
+        let configured = root.join("configured");
+        let reviewed = root.join("reviewed");
+        fs::create_dir(&models).unwrap();
+        symlink(&models, &configured).unwrap();
+        symlink(&models, &reviewed).unwrap();
+        let pack = models.join("fixture.basalt");
+        let path = reviewed.join("fixture.basalt");
+        fs::write(&pack, b"synthetic pack").unwrap();
+        let cfg = json!({"models_dir":configured});
+        let review = review_removal(&cfg, &path, None)
+            .expect("a regular pack in the same directory should be reviewable through an alias");
+
+        let queued = json!({"models_dir":configured,"model_pack":"fixture.basalt"});
+        let in_use = "This pack is in use by Basalt.";
+        assert_eq!(
+            review_removal(&queued, &path, None).err().as_deref(),
+            Some("This pack is selected for next start.")
+        );
+        // Confirmation checks the queued pack in remove_pack_checked, too.
+        assert!(remove_reviewed(&queued, &review, None)
+            .unwrap_err()
+            .contains("is the active model"));
+        assert_eq!(
+            review_removal(&cfg, &path, Some(&pack)).err().as_deref(),
+            Some(in_use)
+        );
+        assert_eq!(
+            remove_reviewed(&cfg, &review, Some(&pack)).err().as_deref(),
+            Some(in_use)
+        );
+        assert_eq!(fs::read(&pack).unwrap(), b"synthetic pack");
+
+        let outside = root.join("outside.basalt");
+        fs::write(&outside, b"outside").unwrap();
+        assert!(review_removal(&cfg, &outside, None).is_err());
+        let subdir = reviewed.join("subdir");
+        fs::create_dir(&subdir).unwrap();
+        let nested = subdir.join("nested.basalt");
+        fs::write(&nested, b"nested").unwrap();
+        assert!(review_removal(&cfg, &nested, None).is_err());
+
+        remove_reviewed(&cfg, &review, None).unwrap();
+        assert!(!pack.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn desktop_install_uses_the_resolved_models_directory() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let root = temp_dir("desktop-install-alias");
+        let models = root.join("models");
+        let alias = root.join("alias");
+        let other = root.join("other");
+        let file = HfFile {
+            name: "fixture.basalt".into(),
+            size: Some(3),
+            sha256: None,
+        };
+        for dir in [&models, &other] {
+            fs::create_dir(dir).unwrap();
+            fs::write(dir.join(&file.name), b"abc").unwrap();
+        }
+        symlink(&models, &alias).unwrap();
+        let review = pack_destination(&alias, &file, |_| Some(0)).unwrap();
+        assert_eq!(review.mode, DownloadMode::VerifyExisting);
+        let confirm =
+            |dir: &Path| desktop_install_pack(dir, &file, &review, ("", &[]), |_| Some(0), |_| {});
+        assert_eq!(
+            confirm(&models),
+            Ok(PackInstall::NoChecksum {
+                bytes: 3,
+                existing: true
+            })
+        );
+        fs::remove_file(&alias).unwrap();
+        symlink(&other, &alias).unwrap();
+        assert!(matches!(confirm(&alias), Err(PackInstallError::Blocked(_))));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

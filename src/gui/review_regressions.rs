@@ -124,7 +124,6 @@ fn long_config_paths_do_not_obscure_settings_or_recovery() {
     app.tab = Tab::Settings;
     app.s_port = "8124".into();
     app.s_host = "localhost".into();
-    let mut observations = Vec::new();
     for (x, y) in [
         (1020.0, 700.0),
         (640.0, 560.0),
@@ -135,39 +134,50 @@ fn long_config_paths_do_not_obscure_settings_or_recovery() {
         let size = egui::vec2(x, y);
         let _ = frame(&mut app, &ctx, size, vec![]);
         let drawn = labels(&frame(&mut app, &ctx, size, vec![]));
-        let mut wheel = vec![Event::PointerMoved(egui::pos2(x * 0.4, y - 40.0))];
-        wheel.push(Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Point,
-            delta: egui::vec2(0.0, -55.0),
-            modifiers: Modifiers::NONE,
-        });
-        let after = labels(&frame(&mut app, &ctx, size, wheel));
-        let visible = |name: &str| {
-            drawn
-                .iter()
-                .chain(&after)
-                .any(|(text, rect)| text == name && rect.bottom() <= y)
+        let screen = Rect::from_min_size(Pos2::ZERO, size);
+        let visible = |rows: &[(String, Rect)], name: &str| {
+            rows.iter()
+                .any(|(text, rect)| text == name && screen.contains_rect(*rect))
         };
-        observations.push((
-            x,
-            y,
-            visible("Save for later"),
-            visible("Reload from disk"),
-            visible("Connection"),
-        ));
+        for action in ["Save for later", "Reload from disk"] {
+            assert!(
+                visible(&drawn, action),
+                "Settings at {x}x{y}: {action} not visible before scrolling. Labels: {drawn:#?}"
+            );
+        }
+        if !visible(&drawn, "Connection") {
+            let wheel = vec![
+                Event::PointerMoved(egui::pos2(x * 0.4, y - 40.0)),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -55.0),
+                    modifiers: Modifiers::NONE,
+                },
+            ];
+            let mut after = labels(&frame(&mut app, &ctx, size, wheel));
+            // ScrollArea applies wheel input after painting, and egui spreads
+            // the movement over frames. RawInput advances on a fixed timestep.
+            for _ in 0..12 {
+                if visible(&after, "Connection") {
+                    break;
+                }
+                after = labels(&frame(&mut app, &ctx, size, vec![]));
+            }
+            assert!(
+                visible(&after, "Connection"),
+                "Settings at {x}x{y}: Connection not reached by scrolling. Before: {drawn:#?}; after: {after:#?}"
+            );
+        }
     }
     fs::write(&path, "not valid JSON").unwrap();
     let mut recover = App::new(Some(path));
-    let out = labels(&frame(
-        &mut recover,
-        &context(),
-        egui::vec2(480.0, 420.0),
-        vec![],
-    ));
+    let size = egui::vec2(480.0, 420.0);
+    let out = labels(&frame(&mut recover, &context(), size, vec![]));
+    let screen = Rect::from_min_size(Pos2::ZERO, size);
     assert!(
-        observations.iter().all(|o| o.2 && o.3 && o.4)
-            && out.iter().any(|(t, _)| t == "Reload from disk"),
-        "Settings (width, height, Save, Reload, Connection): {observations:?}; recovery: {out:?}"
+        out.iter()
+            .any(|(text, rect)| text == "Reload from disk" && screen.contains_rect(*rect)),
+        "Recovery at 480x420: Reload from disk not visible. Labels: {out:#?}"
     );
 }
 
