@@ -67,6 +67,13 @@ Long operations run on worker threads, so the window never blocks; model downloa
 
 Screenshots are from a source build with sample data: the engine, GPU readings and catalog entries are made up. The v1.0.0 release downloads still have the previous interface.
 
+### Known issues
+
+These affect the desktop app built from `main`, in unusual cases.
+
+* **A server that has just exited can look ready for a moment.** If the replacement dies right after answering during a restart or switch, the app keeps **Restore**, but the Dashboard can show Ready and **Copy API** until the next status check, about 1.5 seconds later. The copied address will not work.
+* **Removing a pack can delete the one selected or in use** when the models folder is reachable by two different paths, for example mounted twice with a Linux bind mount. The same may happen on Windows if the saved pack name ends with a dot (found by reading the code, not run). In such a setup, check which pack is selected and running before you confirm a removal.
+
 ## Build from source
 
 Requires Rust (any recent stable) to build. Then:
