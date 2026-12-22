@@ -175,7 +175,9 @@ fn exercise(root: &Path) {
         "{}",
         String::from_utf8_lossy(&built.stderr)
     );
-    fs::write(root.join("alpha.basalt"), b"A").unwrap();
+    let alpha = root.join("alpha.basalt");
+    fs::write(&alpha, b"A").unwrap();
+    let canonical_alpha = alpha.canonicalize().unwrap();
     let beta = root.join("beta.basalt");
     fs::write(&beta, b"B").unwrap();
     let reserve_api = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -210,10 +212,7 @@ fn exercise(root: &Path) {
         assert_eq!(view.apis()[0].1, format!("http://127.0.0.1:{port}/v1"));
         let snap = view.snapshot.unwrap();
         assert_eq!(snap.health.as_ref().unwrap().context, Some(262144));
-        assert_eq!(
-            snap.launch_pack.as_deref(),
-            root.join("alpha.basalt").to_str()
-        );
+        assert_eq!(snap.launch_pack.as_deref(), canonical_alpha.to_str());
         app.active_run.as_ref().unwrap().identity().pid
     };
     let first = ready(&mut app, &ctx);
@@ -269,7 +268,10 @@ fn exercise(root: &Path) {
         serde_json::from_slice(&fs::read(config::state_path()).unwrap()).unwrap();
     let b_pid = started_b["pid"].as_u64().unwrap() as u32;
     assert_ne!(b_pid, third);
-    assert_eq!(started_b["launch"]["pack"], json!(beta));
+    assert_eq!(
+        started_b["launch"]["pack"],
+        json!(beta.canonicalize().unwrap())
+    );
     assert_eq!(read_saved()["model_pack"], "beta.basalt");
     wait(&mut app, &ctx, "B exited", |app| {
         sys::desktop_process_gone(b_pid)

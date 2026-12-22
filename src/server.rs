@@ -886,20 +886,9 @@ pub(crate) fn desktop_observe(
     let target = evidence
         .as_ref()
         .map_or(selected, |(launch, _)| &launch.target);
-    let watched = if pinned.is_some() && evidence.is_none() {
-        DesktopSnapshot {
-            phase: DesktopPhase::Unavailable,
-            reason: Some(
-                "The watched launch could not be verified. Waiting for confirmed exit.".into(),
-            ),
-            ..Default::default()
-        }
-    } else {
-        let watch_exited = exited && evidence.is_none();
-        let mut snapshot = observe_target(target, state, evidence);
-        snapshot.watch_exited = watch_exited;
-        snapshot
-    };
+    let watch_exited = exited && evidence.is_none();
+    let mut watched = observe_target(target, state, evidence, pinned);
+    watched.watch_exited = watch_exited;
     // A launch/stop occurring during the request supersedes its response, even on the same port.
     if read_desktop_state(path) == record {
         (target.clone(), watched)
@@ -919,6 +908,7 @@ fn observe_target(
     target: &DesktopTarget,
     state: Option<&State>,
     evidence: Option<(&DesktopLaunch, DesktopRouter)>,
+    pinned: Option<&sys::ProcessIdentity>,
 ) -> DesktopSnapshot {
     use DesktopPhase::*;
     let interfaces = sys::desktop_ips();
@@ -926,48 +916,41 @@ fn observe_target(
     let candidates = target.api.candidates(&interfaces);
     let cutoff = Instant::now() + Duration::from_secs(2);
     let launch = evidence.as_ref().map(|(launch, _)| *launch);
+    // A remembered watch can prove where health came from, not authorize effects.
+    let listener = launch.map(|l| &l.identity).or(pinned);
+    let serves = |addr| listener.is_none_or(|identity| identity.serves(addr));
     let mut responses: Vec<_> = candidates
         .iter()
         .copied()
         .take_while(|_| Instant::now() < cutoff)
         .filter_map(|addr| {
-            let owns = || launch.is_none_or(|l| l.identity.serves(addr));
-            owns()
+            serves(addr)
                 .then(|| health_at(&agent, addr))
                 .flatten()
-                .filter(|_| owns())
+                .filter(|_| serves(addr))
                 .map(|h| (addr, h))
         })
         .collect();
     // Tie the process to the same address that supplied the displayed state. If /health
     // is down we can still stop a proven listener, but there is no copy action.
-    let peer = responses.first().map(|(addr, _)| *addr);
-    let owner = launch.and_then(|launch| {
-        peer.filter(|a| launch.identity.serves(*a))
-            .or_else(|| {
-                peer.is_none()
-                    .then(|| {
-                        candidates
-                            .iter()
-                            .copied()
-                            .find(|a| launch.identity.serves(*a))
-                    })
-                    .flatten()
-            })
-            .map(|peer| DesktopOwner {
-                launch: launch.clone(),
-                peer,
-            })
+    let peer = match responses.first() {
+        Some((addr, _)) => serves(*addr).then_some(*addr),
+        None if launch.is_some() => candidates.iter().copied().find(|&addr| serves(addr)),
+        None => None,
+    };
+    let owner = launch.zip(peer).map(|(launch, peer)| DesktopOwner {
+        launch: launch.clone(),
+        peer,
     });
-    if launch.is_some() && owner.is_none() {
+    if peer.is_none() {
         responses.clear();
     }
     let health = responses.first().map(|(_, h)| h.clone());
     let elapsed =
         launch.map(|l| Duration::from_secs(unix_seconds().saturating_sub(l.started_secs)));
-    let available = health.is_none() && target.available();
-    let can_start = launch.is_none() && state.is_some_and(state_inactive) && available;
-    let starting = available && launch.is_some() && owner.is_none();
+    let available = || health.is_none() && target.available();
+    let can_start = listener.is_none() && state.is_some_and(state_inactive) && available();
+    let starting = launch.is_some() && owner.is_none() && available();
     let loading = health.as_ref().is_some_and(|h| h.loading);
     let mut reason = health.as_ref().and_then(|h| h.error.clone());
     let phase = match health.as_ref() {
@@ -989,6 +972,12 @@ fn observe_target(
             Failed
         }
         None if can_start => Stopped,
+        _ if pinned.is_some() && launch.is_none() => {
+            reason = Some(
+                "The watched launch could not be verified. Waiting for confirmed exit.".into(),
+            );
+            Unavailable
+        }
         _ => Unavailable,
     };
     let apis = if phase == Ready {
@@ -998,9 +987,7 @@ fn observe_target(
                 h.loaded
                     && h.error.is_none()
                     && health.as_ref().is_some_and(|first| first.model == h.model)
-                    && owner
-                        .as_ref()
-                        .is_none_or(|o| o.peer == *addr || o.launch.identity.serves(*addr))
+                    && (peer == Some(*addr) || serves(*addr))
             })
             .map(|(addr, _)| (*addr, api_url(*addr)))
             .collect()
@@ -1016,10 +1003,7 @@ fn observe_target(
             .into_iter()
             .take_while(|_| Instant::now() < cutoff)
             .find_map(|addr| {
-                if owner
-                    .as_ref()
-                    .is_some_and(|o| !o.launch.identity.serves(addr))
-                {
+                if !serves(addr) {
                     return None;
                 }
                 let url = format!("http://{addr}/");
@@ -1027,7 +1011,7 @@ fn observe_target(
                     .get(&url)
                     .call()
                     .ok()
-                    .filter(|r| r.status() < 400)
+                    .filter(|r| r.status() < 400 && serves(addr))
                     .map(|_| url)
             })
     } else {
@@ -1958,6 +1942,52 @@ mod tests {
             web_job.join().unwrap();
         }
         assert_eq!(got, [(true, DesktopPhase::Ready, true, true); 2]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn desktop_lost_record_only_reports_health_from_watched_listeners() {
+        let path =
+            std::env::temp_dir().join(format!("lost-desktop-record-{}.json", std::process::id()));
+        let api = TcpListener::bind("127.0.0.1:0").unwrap();
+        let web = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_addr = api.local_addr().unwrap();
+        let web_addr = web.local_addr().unwrap();
+        let target = DesktopTarget::from_config(&json!({
+            "host":"127.0.0.1", "port":api_addr.port(), "web":{"port":web_addr.port()}
+        }));
+        let watch = sys::ProcessIdentity::read(std::process::id()).unwrap();
+        let mut reused = json!(watch);
+        reused["creation"] = json!("different creation");
+        let reused = serde_json::from_value(reused).unwrap();
+        let (_, unverified) = desktop_observe(&path, &target, Some(&reused));
+        assert_eq!(unverified.phase, DesktopPhase::Unavailable);
+        assert!(!unverified.watch_exited && !unverified.can_start);
+        for listener in [&api, &web] {
+            listener.set_nonblocking(true).unwrap();
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock,
+                "an unverified listener must not be probed"
+            );
+        }
+
+        let api_job = local_http(
+            api.try_clone().unwrap(),
+            r#"{"model":"alpha","loaded":true}"#,
+        );
+        let web_job = local_http(web.try_clone().unwrap(), "synthetic web");
+        let (observed, read_only) = desktop_observe(&path, &target, Some(&watch));
+        api_job.join().unwrap();
+        web_job.join().unwrap();
+        assert_eq!(observed, target);
+        assert_eq!(read_only.phase, DesktopPhase::Ready);
+        assert_eq!(read_only.health.unwrap().model.as_deref(), Some("alpha"));
+        assert_eq!(read_only.apis, [(api_addr, api_url(api_addr))]);
+        assert_eq!(read_only.web, Some(format!("http://{web_addr}/")));
+        assert!(!read_only.watch_exited && !read_only.can_start && read_only.owner.is_none());
+        assert!(read_only.launch_pack.is_none() && read_only.sealed_settings.is_none());
+        assert!(ensure_idle(&path, &target, &target).is_err());
     }
 
     #[cfg(target_os = "linux")]
