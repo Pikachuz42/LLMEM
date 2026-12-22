@@ -645,36 +645,60 @@ pub(crate) struct Removal {
     pub path: PathBuf,
     pub name: String,
     pub bytes: u64,
+    source: PathBuf,
     stamp: FileStamp,
 }
+
+const REMOVAL_CHANGED: &str = "The pack or models directory changed. Review the removal again.";
 
 pub(crate) fn review_removal(
     cfg: &Value,
     path: &Path,
     live: Option<&Path>,
 ) -> Result<Removal, String> {
-    let root = config::s(cfg, "models_dir");
+    let models_dir = PathBuf::from(config::s(cfg, "models_dir"));
     let bad_path =
         || "Refusing a link, unsafe path or file outside the models directory.".to_owned();
-    let absolute = std::path::absolute(path).map_err(|_| bad_path())?;
-    let name = absolute
+    let source = std::path::absolute(path).map_err(|_| bad_path())?;
+    if !source
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(pack_filename)
+    {
+        return Err(bad_path());
+    }
+    let path = source
+        .canonicalize()
+        .map_err(|e| format!("Cannot locate the pack: {e}"))?;
+    let name = path
         .file_name()
         .and_then(|n| n.to_str())
         .filter(|n| pack_filename(n))
         .ok_or_else(bad_path)?;
-    let canonical = absolute
-        .canonicalize()
-        .map_err(|e| format!("Cannot locate the pack: {e}"))?;
-    let root = Path::new(&root).canonicalize().map_err(|_| bad_path())?;
-    if canonical.parent() != Some(root.as_path()) {
+    let root = models_dir.canonicalize().map_err(|_| bad_path())?;
+    if path.parent() != Some(root.as_path()) {
         return Err(bad_path());
     }
-    // Directory aliases are fine. As for install, check the original leaf
-    // without following links, not its spelling against the canonical path.
-    let (_, stamp) = open_pack(&absolute)?;
-    if let Ok(queued) = config::model_path(cfg) {
-        if norm(&queued) == norm(&canonical) {
-            return Err("This pack is selected for next start.".into());
+    let is_target = |resolved: &Path| {
+        resolved == path
+            || (cfg!(windows)
+                && resolved
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&path.to_string_lossy()))
+    };
+    // Resolve a relative selection under the same root, never through the
+    // configured spelling again. Compare against the pinned deletion path.
+    let queued = config::s(cfg, "model_pack");
+    if !queued.is_empty() {
+        match root.join(queued).canonicalize() {
+            Ok(queued) if is_target(&queued) => {
+                return Err("This pack is selected for next start.".into());
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                return Err("The selected pack could not be resolved. No file was removed.".into());
+            }
         }
     }
     if let Some(live) = live {
@@ -684,14 +708,27 @@ pub(crate) fn review_removal(
         if !std::fs::symlink_metadata(live).is_ok_and(|m| plain_file(&m)) {
             return Err("The live pack could not be resolved safely. No file was removed.".into());
         }
-        if norm(&resolved) == norm(&canonical) {
+        if is_target(&resolved) {
             return Err("This pack is in use by Basalt.".into());
         }
+    }
+    // Check the supplied leaf without following links, and stamp the resolved
+    // entry itself. An alias may not contribute a stamp for a different file.
+    let (_, source_stamp) = open_pack(&source)?;
+    if models_dir.canonicalize().ok().as_deref() != Some(root.as_path())
+        || source.canonicalize().ok().as_deref() != Some(path.as_path())
+    {
+        return Err(REMOVAL_CHANGED.into());
+    }
+    let (_, stamp) = open_pack(&path)?;
+    if source_stamp != stamp {
+        return Err(REMOVAL_CHANGED.into());
     }
     Ok(Removal {
         name: name.to_owned(),
         bytes: stamp.bytes,
-        path: absolute,
+        path,
+        source,
         stamp,
     })
 }
@@ -775,25 +812,11 @@ pub(crate) fn remove_reviewed(
     review: &Removal,
     live: Option<&Path>,
 ) -> Result<(), String> {
-    let path = review
-        .path
-        .to_str()
-        .ok_or("The pack path is not valid text.")?;
-    remove_pack_checked(
-        cfg,
-        path,
-        true,
-        false,
-        |_| {},
-        |target| {
-            let current = review_removal(cfg, &review.path, live)?;
-            if current != *review || review.path.canonicalize().ok().as_deref() != Some(target) {
-                return Err("The pack changed since confirmation. No file was removed.".into());
-            }
-            Ok(())
-        },
-    )?;
-    Ok(())
+    if review_removal(cfg, &review.source, live)? != *review {
+        return Err(REMOVAL_CHANGED.into());
+    }
+    std::fs::remove_file(&review.path)
+        .map_err(|e| format!("could not remove {}: {e}", shown(&review.path)))
 }
 
 /// Delete a pack from models_dir. Refuses the active pack unless `force` is set.
@@ -802,18 +825,7 @@ pub fn remove_pack<L: FnMut(&str)>(
     name: &str,
     assume_yes: bool,
     force: bool,
-    log: L,
-) -> Result<i32, String> {
-    remove_pack_checked(cfg, name, assume_yes, force, log, |_| Ok(()))
-}
-
-fn remove_pack_checked(
-    cfg: &Value,
-    name: &str,
-    assume_yes: bool,
-    force: bool,
-    mut log: impl FnMut(&str),
-    before_unlink: impl FnOnce(&Path) -> Result<(), String>,
+    mut log: L,
 ) -> Result<i32, String> {
     let root = std::fs::canonicalize(config::s(cfg, "models_dir")).map_err(|_| {
         format!(
@@ -876,7 +888,6 @@ fn remove_pack_checked(
             return Ok(1);
         }
     }
-    before_unlink(&target)?;
     std::fs::remove_file(&target)
         .map_err(|e| format!("could not remove {}: {e}", shown(&target)))?;
     log(&format!("removed {} (freed {size})", shown(&target)));
@@ -1149,16 +1160,48 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn desktop_remove_review_binds_the_resolved_entry_if_the_alias_moves() {
+        use std::{fs, os::unix::fs::symlink};
+
+        let root = temp_dir("desktop-remove-retarget");
+        let original = root.join("original");
+        let other = root.join("other");
+        let alias = root.join("models");
+        let name = "fixture.basalt";
+        for (dir, contents) in [(&original, b"old"), (&other, b"new")] {
+            fs::create_dir(dir).unwrap();
+            fs::write(dir.join(name), contents).unwrap();
+        }
+        symlink(&original, &alias).unwrap();
+        let cfg = json!({"models_dir":alias});
+        let review = review_removal(&cfg, &alias.join(name), None).unwrap();
+        let approved = original.join(name).canonicalize().unwrap();
+        fs::remove_file(&alias).unwrap();
+        symlink(&other, &alias).unwrap();
+        assert!(remove_reviewed(&cfg, &review, None).is_err());
+        assert_eq!(fs::read(original.join(name)).unwrap(), b"old");
+        assert_eq!(fs::read(other.join(name)).unwrap(), b"new");
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(
+            review.path, approved,
+            "the review must bind the entry to unlink, not only a mutable spelling of its parent"
+        );
+    }
+
     #[test]
     fn desktop_remove_rechecks_live_and_queued_and_refuses_links() {
         let root = temp_dir("desktop-remove-protected");
+        let alternate = root.join("subdir");
+        std::fs::create_dir(&alternate).unwrap();
         let a = root.join("alpha.basalt");
         let b = root.join("beta.basalt");
         let c = root.join("inactive.basalt");
         for file in [&a, &b, &c] {
             std::fs::write(file, b"x").unwrap();
         }
-        let cfg = json!({"models_dir":root});
+        let cfg = json!({"models_dir":alternate.join("..")});
         let ar = review_removal(&cfg, &a, None).unwrap();
         let br = review_removal(&cfg, &b, None).unwrap();
         let cr = review_removal(&cfg, &c, None).unwrap();
@@ -1208,10 +1251,10 @@ mod tests {
             review_removal(&queued, &path, None).err().as_deref(),
             Some("This pack is selected for next start.")
         );
-        // Confirmation checks the queued pack in remove_pack_checked, too.
-        assert!(remove_reviewed(&queued, &review, None)
-            .unwrap_err()
-            .contains("is the active model"));
+        assert_eq!(
+            remove_reviewed(&queued, &review, None).err().as_deref(),
+            Some("This pack is selected for next start.")
+        );
         assert_eq!(
             review_removal(&cfg, &path, Some(&pack)).err().as_deref(),
             Some(in_use)

@@ -2,7 +2,10 @@
 use super::*;
 use std::{env, net::TcpListener, path::Path, process::Command, thread};
 
-// Like the native proof fixture: read the emitted router once and report its context.
+const ALIAS: &str = "fixture-model";
+const REVIEWED_ALIAS: &str = "reviewed-model";
+
+// Read the emitted router once. In named mode /health reports its alias, not the pack.
 // Normally omit the alias and reject B; the late-Ready cases drive health through a fixture file.
 const ENGINE: &str = r##"
 use std::{fs, io::{Read, Write}, net::TcpListener, path::PathBuf, time::{Duration, Instant}};
@@ -23,6 +26,8 @@ fn main() {
     println!("fixture options extra={} marker={marker}", !extra.is_empty());
     let beta = config.contains("/beta.basalt\"");
     let ctx = number("\"max-context\":");
+    let alias = config.split_once("\"alias\": \"").unwrap().1.split_once('"').unwrap().0;
+    let replacement = beta || ctx == 8192 || std::env::current_dir().unwrap().ends_with("next-engine");
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut failed_at = None::<Instant>;
     while Instant::now() < deadline && !router.with_file_name("test-exit").exists()
@@ -32,11 +37,21 @@ fn main() {
             stream.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
             let Ok(n) = stream.read(&mut req) else { continue };
             if n == 0 { continue }
+            let mode = fs::read_to_string(router.with_file_name("test-health"));
             let body = if !req.starts_with(b"GET /health ") {
+                if mode.as_deref().is_ok_and(|mode| mode == "ready-exit-on-web") {
+                    println!("fixture exited during the Ready poll's web probe");
+                    return;
+                }
                 "web fixture".to_owned()
-            } else if let Ok(mode) = fs::read_to_string(router.with_file_name("test-health")) {
-                let loaded = mode != "loading" || (!beta && ctx != 8192);
-                let model = if mode == "wrong" { "unexpected" } else if beta { "beta" } else { "alpha" };
+            } else if let Ok(mode) = mode {
+                let loaded = !mode.starts_with("loading") || !replacement;
+                let model = match mode.as_str() {
+                    "wrong" => "unexpected",
+                    "old-alias" => "fixture-model",
+                    "loading-embedded" => "embedded-model",
+                    _ => alias,
+                };
                 format!("{{\"loaded\":{loaded},\"model\":\"{model}\",\"max_context\":{ctx}}}")
             } else if beta {
                 failed_at.get_or_insert_with(Instant::now);
@@ -65,8 +80,10 @@ fn reopened_custom_options_preserve_the_live_recipe() {
 #[test]
 fn late_ready_custom_apply_clears_the_failure_and_allows_review() {
     isolated("late-apply", |root| {
-        let (mut app, ctx, pid) = timed_out_replacement(root, true);
-        verify_late_ready(&mut app, &ctx, pid, "alpha", "custom Apply");
+        let (mut app, ctx, pid) =
+            timed_out_replacement(root, Replacement::Apply { alias: None }, "loading");
+        refuse_late_model(&mut app, &ctx, pid, "wrong", "unexpected", "Apply");
+        verify_late_ready(&mut app, &ctx, pid, ALIAS, "custom Apply");
         app.s_ctx = "6144".into();
         app.run_action(Action::ApplySettings(egui::Id::new("next-apply")));
         wait(&mut app, &ctx, "next Apply can be reviewed", |app| {
@@ -82,11 +99,20 @@ fn late_ready_custom_apply_clears_the_failure_and_allows_review() {
 #[test]
 fn late_ready_model_switch_clears_the_failure_only_for_owned_health() {
     isolated("late-switch", |root| {
-        let (mut app, ctx, pid) = timed_out_replacement(root, false);
+        let (mut app, ctx, pid) = timed_out_replacement(root, Replacement::Pack, "loading");
+        assert_eq!(
+            app.live
+                .view(Instant::now())
+                .snapshot
+                .unwrap()
+                .launch_pack
+                .as_deref(),
+            root.join("beta.basalt").canonicalize().unwrap().to_str()
+        );
         let state = config::state_path();
         let missing = state.with_file_name("test-hidden-record");
         fs::rename(&state, &missing).unwrap();
-        fs::write(state.with_file_name("test-health"), "ready").unwrap();
+        set_health("ready");
         wait(
             &mut app,
             &ctx,
@@ -98,16 +124,131 @@ fn late_ready_model_switch_clears_the_failure_only_for_owned_health() {
         );
         assert!(has_failed_restore(&app, "timeout"));
         assert_eq!(launches(), 2);
+        set_health("wrong");
         fs::rename(missing, state).unwrap();
-        verify_late_ready(&mut app, &ctx, pid, "beta", "model switch");
+        refuse_late_model(&mut app, &ctx, pid, "wrong", "unexpected", "model switch");
+        verify_late_ready(&mut app, &ctx, pid, ALIAS, "model switch");
         assert_eq!(launches(), 2);
+    });
+}
+
+#[test]
+fn late_ready_engine_switch_requires_the_expected_model() {
+    isolated("late-engine", |root| {
+        let (mut app, ctx, pid) = timed_out_replacement(root, Replacement::Engine, "loading");
+        refuse_late_model(&mut app, &ctx, pid, "wrong", "unexpected", "engine switch");
+        app.busy = Some("Unrelated fixture job".into());
+        verify_late_ready(&mut app, &ctx, pid, ALIAS, "engine switch");
+        assert_eq!(app.busy.as_deref(), Some("Unrelated fixture job"));
+        assert_eq!(launches(), 2);
+    });
+}
+
+#[test]
+fn initial_ready_after_a_reviewed_alias_change_requires_the_new_alias() {
+    isolated("initial-alias", |root| {
+        let (mut app, ctx, first) = begin_replacement(
+            root,
+            Replacement::Apply {
+                alias: Some(REVIEWED_ALIAS),
+            },
+            "old-alias",
+        );
+        wait(
+            &mut app,
+            &ctx,
+            "replacement reports the old alias in its first Ready",
+            |app| {
+                app.active_run.as_ref().is_some_and(|run| {
+                    let pid = run.identity().pid;
+                    pid != first && owned_ready_as(app, pid, ALIAS)
+                })
+            },
+        );
+        let router: Value =
+            serde_json::from_slice(&fs::read(config::serve_config_path()).unwrap()).unwrap();
+        assert_eq!(router["models"][0]["alias"], REVIEWED_ALIAS);
+        assert_eq!(launches(), 2);
+        assert!(
+            has_failed_restore(&app, "did not match"),
+            "the old alias was accepted in the initial Ready despite the reviewed alias change"
+        );
+        let pid = app.active_run.as_ref().unwrap().identity().pid;
+        verify_late_ready(&mut app, &ctx, pid, REVIEWED_ALIAS, "Apply alias change");
+        assert_eq!(launches(), 2);
+    });
+}
+
+#[test]
+fn late_ready_model_switch_keeps_restore_if_the_identity_is_unknown() {
+    isolated("late-unknown-model", |root| {
+        let (mut app, ctx, pid) =
+            timed_out_replacement(root, Replacement::Pack, "loading-embedded");
+        refuse_late_model(
+            &mut app,
+            &ctx,
+            pid,
+            "ready",
+            ALIAS,
+            "switch without a corroborated alias",
+        );
+    });
+}
+
+#[test]
+fn replacement_exit_during_the_ready_poll_keeps_restore() {
+    isolated("late-ready-then-exit", |root| {
+        let (mut app, ctx, pid) = timed_out_replacement(root, Replacement::Engine, "loading");
+        assert!(!app.polling);
+        set_health("ready-exit-on-web");
+        app.next_poll = Instant::now();
+        app.poll_health(&ctx);
+        assert!(app.polling);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        // Consume this one real poll only after the fixture has exited. Its web probe
+        // can only have happened after a successful Ready health reply from that PID.
+        while app.polling {
+            assert!(
+                Instant::now() < deadline,
+                "waiting for exit during the Ready poll"
+            );
+            if sys::desktop_process_gone(pid) {
+                app.drain();
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(fs::read_to_string(config::log_path())
+            .unwrap()
+            .contains("fixture exited during the Ready poll's web probe"));
+        app.settle_transition(Instant::now());
+        wait(
+            &mut app,
+            &ctx,
+            "confirmed exit allows explicit Restore",
+            |app| {
+                app.active_run.is_none()
+                    && app
+                        .live
+                        .view(Instant::now())
+                        .snapshot
+                        .is_some_and(|s| s.can_start)
+            },
+        );
+        assert_eq!(launches(), 2);
+        assert!(
+            has_failed_restore(&app, "timeout"),
+            "an exited replacement cleared the failure and discarded Restore"
+        );
+        println!(
+            "PID {pid} exited during the Ready poll's web probe; Restore retained, two launches"
+        );
     });
 }
 
 #[test]
 fn late_ready_restore_still_requires_the_expected_model() {
     isolated("late-restore", |root| {
-        let (mut app, ctx, pid) = timed_out_replacement(root, false);
+        let (mut app, ctx, pid) = timed_out_replacement(root, Replacement::Pack, "loading");
         app.run_action(Action::Process(ProcessAction::Stop));
         wait(&mut app, &ctx, "failed B exited before Restore", |app| {
             sys::desktop_process_gone(pid)
@@ -118,22 +259,22 @@ fn late_ready_restore_still_requires_the_expected_model() {
                     .is_some_and(|s| s.can_start)
         });
         assert!(has_failed_restore(&app, "timeout"));
-        fs::write(config::state_path().with_file_name("test-health"), "wrong").unwrap();
-        let restore = point(&mut app, &ctx, "Restore alpha");
+        set_health("wrong");
+        let restore = point(&mut app, &ctx, "Restore fixture-model");
         click(&mut app, &ctx, restore);
         wait(
             &mut app,
             &ctx,
             "owned Ready but the wrong restored model",
             |app| {
-                has_failed_restore(app, "did not match the previous model")
+                has_failed_restore(app, "did not match")
                     && app.live.view(Instant::now()).model() == "unexpected"
             },
         );
         let restored = app.active_run.as_ref().unwrap().identity().pid;
         assert_ne!(pid, restored);
         assert_eq!(launches(), 3);
-        verify_late_ready(&mut app, &ctx, restored, "alpha", "Restore");
+        verify_late_ready(&mut app, &ctx, restored, ALIAS, "Restore");
         assert_eq!(launches(), 3);
     });
 }
@@ -337,7 +478,20 @@ fn launches() -> usize {
         .count()
 }
 
-fn timed_out_replacement(root: &Path, custom_apply: bool) -> (App, egui::Context, u32) {
+enum Replacement {
+    Apply { alias: Option<&'static str> },
+    Pack,
+    Engine,
+}
+
+fn set_health(mode: &str) {
+    let state = config::state_path();
+    let tmp = state.with_file_name("test-health-next");
+    fs::write(&tmp, mode).unwrap();
+    fs::rename(tmp, state.with_file_name("test-health")).unwrap();
+}
+
+fn begin_replacement(root: &Path, change: Replacement, mode: &str) -> (App, egui::Context, u32) {
     let dir = fixture_engine(root);
     let port = TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -346,62 +500,88 @@ fn timed_out_replacement(root: &Path, custom_apply: bool) -> (App, egui::Context
         .port();
     let path = config::config_path();
     let initial = json!({"host":"127.0.0.1", "port":port, "models_dir":root, "engine_dir":dir,
-        "model_pack":"alpha.basalt", "model_alias":"alpha", "startup_timeout":1,
+        "model_pack":"alpha.basalt", "model_alias":ALIAS, "startup_timeout":if mode.starts_with("loading") { 1 } else { 5 },
         "engine_args":{"max-context":262144}});
-    let initial = if custom_apply {
+    let initial = if matches!(change, Replacement::Apply { alias: None }) {
         with_options(initial)
     } else {
         initial
     };
     fs::write(&path, initial.to_string()).unwrap();
-    fs::write(
-        config::state_path().with_file_name("test-health"),
-        "loading",
-    )
-    .unwrap();
+    set_health(mode);
     let ctx = context();
     let mut app = App::new(Some(path.clone()));
     wait(&mut app, &ctx, "late Ready fixture idle", |app| {
         app.live.view(Instant::now()).phase == Phase::Stopped
     });
     app.run_action(Action::Process(ProcessAction::Start));
-    wait(&mut app, &ctx, "initial owned alpha Ready", |app| {
-        app.active_run.as_ref().is_some_and(|run| {
-            let view = app.live.view(Instant::now());
-            view.model() == "alpha"
-                && view.phase == Phase::Ready
-                && view.snapshot.is_some_and(|snapshot| run.matches(snapshot))
-        })
+    let initial_model = if mode == "loading-embedded" {
+        "embedded-model"
+    } else {
+        ALIAS
+    };
+    wait(&mut app, &ctx, "initial owned Ready", |app| {
+        app.active_run
+            .as_ref()
+            .is_some_and(|run| owned_ready_as(app, run.identity().pid, initial_model))
     });
     let first = app.active_run.as_ref().unwrap().identity().pid;
     drop(app);
     let mut app = reopen_ready(&path, &ctx);
-    let accept = if custom_apply {
-        app.tab = Tab::Settings;
-        app.s_ctx = "8192".into();
-        app.run_action(Action::ApplySettings(egui::Id::new("late-apply")));
-        wait(&mut app, &ctx, "reviewed custom Apply", |app| {
-            matches!(
-                app.form.confirm.as_ref().map(|p| &p.value),
-                Some(settings::Confirm::Apply(_))
-            )
-        });
-        "Restart Basalt"
-    } else {
-        app.run_action(Action::UsePack(
-            root.join("beta.basalt").to_string_lossy().into_owned(),
-            egui::Id::new("late-switch"),
-        ));
-        "Switch and restart"
+    let opener = egui::Id::new("replacement");
+    let accept = match change {
+        Replacement::Apply { alias } => {
+            app.tab = Tab::Settings;
+            app.s_ctx = "8192".into();
+            if let Some(alias) = alias {
+                app.s_alias = alias.into();
+            }
+            app.run_action(Action::ApplySettings(opener));
+            wait(&mut app, &ctx, "reviewed Apply", |app| {
+                matches!(
+                    app.form.confirm.as_ref().map(|p| &p.value),
+                    Some(settings::Confirm::Apply(_))
+                )
+            });
+            "Restart Basalt"
+        }
+        Replacement::Pack => {
+            app.run_action(Action::UsePack(
+                root.join("beta.basalt").to_string_lossy().into_owned(),
+                opener,
+            ));
+            "Switch and restart"
+        }
+        Replacement::Engine => {
+            let next = root.join("next-engine");
+            fs::create_dir_all(next.join("bin")).unwrap();
+            fs::copy(sys::engine_binary(&dir), sys::engine_binary(&next)).unwrap();
+            app.run_action(Action::UseEngine(
+                next.to_string_lossy().into_owned(),
+                "fixture".into(),
+                opener,
+            ));
+            "Switch and restart"
+        }
     };
     let confirm = point(&mut app, &ctx, accept);
     click(&mut app, &ctx, confirm);
+    (app, ctx, first)
+}
+
+fn timed_out_replacement(
+    root: &Path,
+    change: Replacement,
+    mode: &str,
+) -> (App, egui::Context, u32) {
+    let (mut app, ctx, first) = begin_replacement(root, change, mode);
     wait(
         &mut app,
         &ctx,
         "replacement times out but is still owned",
         |app| {
-            has_failed_restore(app, "timeout")
+            !app.polling
+                && has_failed_restore(app, "timeout")
                 && app.live.view(Instant::now()).snapshot.is_some_and(|s| {
                     s.phase != Phase::Ready
                         && !s.can_start
@@ -416,19 +596,46 @@ fn timed_out_replacement(root: &Path, custom_apply: bool) -> (App, egui::Context
     (app, ctx, pid)
 }
 
+fn owned_ready_as(app: &App, pid: u32, model: &str) -> bool {
+    let view = app.live.view(Instant::now());
+    view.phase == Phase::Ready
+        && view.model() == model
+        && view.snapshot.is_some_and(|s| {
+            app.active_run
+                .as_ref()
+                .is_some_and(|run| run.identity().pid == pid && run.matches(s))
+        })
+}
+
+fn refuse_late_model(
+    app: &mut App,
+    ctx: &egui::Context,
+    pid: u32,
+    mode: &str,
+    model: &str,
+    operation: &str,
+) {
+    set_health(mode);
+    wait(
+        app,
+        ctx,
+        "owned replacement reports the unverified model",
+        |app| owned_ready_as(app, pid, model),
+    );
+    assert_eq!(launches(), 2);
+    assert!(
+        has_failed_restore(app, "timeout"),
+        "{operation} verified {model} on PID {pid} and discarded Restore"
+    );
+    println!("{operation}: owned PID {pid} reported {model}; Restore retained, two launches");
+}
+
 fn verify_late_ready(app: &mut App, ctx: &egui::Context, pid: u32, model: &str, operation: &str) {
     let state = config::state_path();
     let record = fs::read(&state).unwrap();
-    fs::write(state.with_file_name("test-health"), "ready").unwrap();
+    set_health("ready");
     wait(app, ctx, "same owned PID is now Ready", |app| {
-        let view = app.live.view(Instant::now());
-        view.phase == Phase::Ready
-            && view.model() == model
-            && view.snapshot.is_some_and(|s| {
-                app.active_run
-                    .as_ref()
-                    .is_some_and(|run| run.identity().pid == pid && run.matches(s))
-            })
+        owned_ready_as(app, pid, model)
     });
     assert_eq!(fs::read(state).unwrap(), record);
     assert!(
@@ -622,10 +829,10 @@ fn exercise(root: &Path, custom: bool) {
     click(&mut app, &ctx, restore);
     let restored = ready(&mut app, &ctx);
     assert!(![first, second, third, b_pid].contains(&restored));
-    assert!(matches!(
-        &app.transition,
-        Some(transition::Transition::Ready(_))
-    ));
+    assert!(
+        has_failed_restore(&app, ""),
+        "unnamed Ready cannot verify the Restore or discard recovery"
+    );
     assert_eq!(read_saved(), pending);
     let log = fs::read_to_string(config::log_path()).unwrap();
     assert_eq!(log.lines().filter(|l| *l == "fixture bound").count(), 5);
@@ -640,5 +847,5 @@ fn exercise(root: &Path, custom: bool) {
     wait(&mut app, &ctx, "explicit Stop", |_| {
         sys::desktop_process_gone(restored) && !config::state_path().exists()
     });
-    println!("Verified five launches (A, two unchanged Restarts, failed B, explicit restored A), custom options={custom}; saved context 6144 versus verified unnamed A health 262144");
+    println!("Verified five launches (A, two unchanged Restarts, failed B, explicit Restore A), custom options={custom}; saved context 6144 versus unnamed A health 262144, Restore retained");
 }

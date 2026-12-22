@@ -1051,6 +1051,14 @@ fn observe_target(
     } else {
         None
     };
+    // The web probe can outlive the listener that answered /health.
+    if phase == Ready && listener.zip(peer).is_some_and(|(p, addr)| !p.serves(addr)) {
+        return DesktopSnapshot {
+            phase: Unavailable,
+            reason: Some("The serving process changed during the check.".into()),
+            ..Default::default()
+        };
+    }
     DesktopSnapshot {
         phase,
         health,
@@ -1148,7 +1156,7 @@ pub(crate) fn with_desktop_pack_guard<T>(
 pub(crate) fn desktop_start(cfg: &Value, seen: &DesktopTarget) -> Result<DesktopRun, String> {
     let path = config::state_path();
     let _lock = desktop_lock(&path)?;
-    launch_recipe(DesktopRecipe::from_config(cfg)?, seen, &path)
+    launch_recipe(DesktopRecipe::from_config(cfg)?, seen, &path, None)
 }
 
 pub(crate) fn desktop_restart(
@@ -1165,7 +1173,7 @@ pub(crate) fn desktop_restart(
         recipe.validate_paths()?;
         check_replacement_bindings(&owner.launch.target, owner)
     })?;
-    launch_recipe(recipe, &owner.launch.target, &path)
+    launch_recipe(recipe, &owner.launch.target, &path, None)
 }
 
 // Settings and the router use different names for these editable fields.
@@ -1328,18 +1336,17 @@ pub(crate) fn desktop_apply_settings(
             )?;
             verify_config()
         })?;
-        if has_spawn_options(&previous.options) {
-            // Settings do not change the selection; leave the saved edits pending on Restore.
-            restore = Some(DesktopRestore {
-                recipe: previous,
-                selection: None,
-                model: health.model,
-            });
-        }
+        let expected_model = previous.replacement_model(&recipe, health.model.as_deref());
+        // Settings do not change the selection; leave the saved edits pending on Restore.
+        restore = Some(DesktopRestore {
+            recipe: previous,
+            selection: None,
+            model: health.model,
+        });
         save().map_err(|e| {
             format!("Basalt stopped, but settings were not committed: {e}. No replacement started.")
         })?;
-        launch_recipe(recipe, &owner.launch.target, &path)
+        launch_recipe(recipe, &owner.launch.target, &path, expected_model)
     })();
     (restore, result)
 }
@@ -1417,6 +1424,21 @@ impl DesktopRecipe {
             .ok_or_else(|| "No exact launch pack.".into())
     }
 
+    fn replacement_model(&self, next: &Self, observed: Option<&str>) -> Option<String> {
+        let model = observed?;
+        let old_alias = &self.router["models"][0]["alias"];
+        let new_alias = &next.router["models"][0]["alias"];
+        // Health can be unnamed or report something other than the router alias.
+        // Use the next alias only if the previous live reply corroborated that mapping.
+        if old_alias.as_str() == Some(model) {
+            return new_alias
+                .as_str()
+                .filter(|alias| !alias.trim().is_empty())
+                .map(str::to_owned);
+        }
+        (old_alias == new_alias && self.pack().ok()? == next.pack().ok()?).then(|| model.to_owned())
+    }
+
     fn validate_paths(&self) -> Result<(), String> {
         let (_, binary) = resolve_desktop_engine(&self.dir)?;
         let pack = self.pack()?;
@@ -1431,6 +1453,7 @@ impl DesktopRecipe {
 pub(crate) struct DesktopRun {
     recipe: DesktopRecipe,
     launch: DesktopLaunch,
+    expected_model: Option<String>,
 }
 
 impl DesktopRun {
@@ -1440,6 +1463,10 @@ impl DesktopRun {
 
     pub fn identity(&self) -> &sys::ProcessIdentity {
         &self.launch.identity
+    }
+
+    pub fn expected_model(&self) -> Option<&str> {
+        self.expected_model.as_deref()
     }
 
     pub fn matches(&self, snapshot: &DesktopSnapshot) -> bool {
@@ -1479,6 +1506,7 @@ fn launch_recipe(
     recipe: DesktopRecipe,
     seen: &DesktopTarget,
     state_path: &Path,
+    expected_model: Option<String>,
 ) -> Result<DesktopRun, String> {
     recipe.validate_paths()?;
     let pack = recipe.pack()?.to_owned();
@@ -1536,7 +1564,11 @@ fn launch_recipe(
             log: Some(log.to_string_lossy().into_owned()),
             launch: Some(launch.clone()),
         })?;
-        Ok(DesktopRun { recipe, launch })
+        Ok(DesktopRun {
+            recipe,
+            launch,
+            expected_model,
+        })
     })();
     if record.is_err() {
         // This is our freshly spawned, unreaped Child, not a recorded PID.
@@ -1798,13 +1830,14 @@ fn desktop_switch_at(
             );
         }
         stop_desktop_if(path, owner, check_config)?;
+        let expected_model = previous.replacement_model(&next, health.model.as_deref());
         restore = Some(DesktopRestore {
             recipe: previous,
             selection: Some(undo),
             model: health.model,
         });
         save_selection()?;
-        launch_recipe(next, &owner.launch.target, path)
+        launch_recipe(next, &owner.launch.target, path, expected_model)
     })();
     (restore, result)
 }
@@ -1823,7 +1856,7 @@ pub(crate) fn desktop_restore(
         &DesktopTarget::from_router(&restore.recipe.router["server"]),
     )?;
     save_selection()?;
-    launch_recipe(restore.recipe.clone(), seen, &path)
+    launch_recipe(restore.recipe.clone(), seen, &path, restore.model.clone())
 }
 
 #[cfg(test)]
@@ -2338,6 +2371,7 @@ mod tests {
         let remembered = DesktopRun {
             recipe: live_recipe(&path, &owner, None, load_options).unwrap(),
             launch: owner.launch.clone(),
+            expected_model: None,
         };
         assert_eq!(
             remembered.recipe.options,

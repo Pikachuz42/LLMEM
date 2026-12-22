@@ -15,7 +15,6 @@ pub(super) struct SelectionPrompt {
 
 pub(super) struct Attempt {
     description: String,
-    expected_model: Option<String>,
     restore: Option<DesktopRestore>,
     result: Result<DesktopRun, String>,
 }
@@ -27,7 +26,6 @@ impl Attempt {
     ) -> Self {
         Self {
             description,
-            expected_model: None,
             restore,
             result,
         }
@@ -37,7 +35,6 @@ impl Attempt {
 #[derive(Clone)]
 pub(super) struct PendingReady {
     description: String,
-    expected_model: Option<String>,
     identity: sys::ProcessIdentity,
 }
 
@@ -211,7 +208,6 @@ impl App {
             });
             let _ = tx.send(Msg::Attempt(Box::new(Attempt {
                 description,
-                expected_model: restore.model.clone(),
                 restore: Some(restore),
                 result,
             })));
@@ -232,7 +228,6 @@ impl App {
     pub(super) fn receive_attempt(&mut self, attempt: Attempt) {
         let Attempt {
             description,
-            expected_model,
             restore,
             result,
         } = attempt;
@@ -243,7 +238,6 @@ impl App {
             Ok(run) => {
                 let pending = PendingReady {
                     description,
-                    expected_model,
                     identity: run.identity().clone(),
                 };
                 self.remember_launch(run);
@@ -297,28 +291,24 @@ impl App {
         };
         let view = self.live.view(now);
         let owned = view.snapshot.filter(|s| run.matches(s));
-        if owned
-            .filter(|s| s.phase == Phase::Ready)
-            .and_then(|s| s.health.as_ref())
-            .is_some_and(|h| {
-                pending
-                    .expected_model
-                    .as_deref()
-                    .is_none_or(|model| h.model.as_deref() == Some(model))
-            })
-        {
+        let expected = run.expected_model();
+        let model_matches = expected.is_some()
+            && owned
+                .filter(|s| s.phase == Phase::Ready)
+                .and_then(|s| s.health.as_ref())
+                .is_some_and(|h| h.model.as_deref() == expected);
+        // Even a valid poll may be queued when its process exits. Do not consume
+        // the recovery recipe based on cached ownership alone.
+        if model_matches && run.identity().is_current() {
             // Late health must not release a separate job begun after the failure.
             if waiting.is_some() {
                 self.busy = None;
             }
             self.process_failed = false;
-            self.transition = Some(Transition::Ready(match &pending.expected_model {
-                Some(model) => format!("Restored {model} · Verified with live health"),
-                None => format!(
-                    "{} complete · Verified with live health",
-                    pending.description
-                ),
-            }));
+            self.transition = Some(Transition::Ready(format!(
+                "{} complete · Verified with live health",
+                pending.description
+            )));
             return;
         }
 
@@ -327,7 +317,13 @@ impl App {
         };
         let reason = if let Some(snapshot) = owned {
             match snapshot.phase {
-                Phase::Ready => Some("Fresh health did not match the previous model. Check the live server before retrying.".into()),
+                Phase::Ready if model_matches => {
+                    Some("The new Basalt process could not be verified after its Ready reply.".into())
+                }
+                Phase::Ready if expected.is_none() => {
+                    Some("The expected model identity is unknown. Check the live server before retrying.".into())
+                }
+                Phase::Ready => Some("Fresh health did not match the expected model. Check the live server before retrying.".into()),
                 Phase::Failed => Some(
                     snapshot
                         .reason
